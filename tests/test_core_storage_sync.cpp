@@ -48,12 +48,39 @@ void testColors() {
         CHECK(c && c->red == 0x1a && c->green == 0x2b && c->blue == 0x3c);
     }
     {
+        auto c = parseColor("0x1a2b3c");
+        CHECK(c && c->red == 0x1a && c->green == 0x2b && c->blue == 0x3c);
+    }
+    {
+        auto c = parseColor("0XFF33CC");
+        CHECK(c && c->red == 0xff && c->green == 0x33 && c->blue == 0xcc);
+    }
+    {
+        auto c = parseColor("\"0x00ff88\"");
+        CHECK(c && c->red == 0x00 && c->green == 0xff && c->blue == 0x88);
+    }
+    {
+        auto c = parseColor("ff33cc");
+        CHECK(c && c->red == 0xff && c->green == 0x33 && c->blue == 0xcc);
+    }
+    {
+        auto c = parseColor("00AA55");
+        CHECK(c && c->red == 0x00 && c->green == 0xaa && c->blue == 0x55);
+    }
+    {
         auto c = parseColor("dark_purple");
         CHECK(c && c->red == 0xaa && c->green == 0x00 && c->blue == 0xaa);
     }
     CHECK(!parseColor("").has_value());
     CHECK(!parseColor("#12345").has_value());
     CHECK(!parseColor("#12345G").has_value());
+    CHECK(!parseColor("0x12345").has_value());
+    CHECK(!parseColor("0x1234567").has_value());
+    CHECK(!parseColor("12345").has_value());
+    CHECK(!parseColor("1234567").has_value());
+    CHECK(!parseColor("12345g").has_value());
+    CHECK(!parseColor("0x12345g").has_value());
+    CHECK(!parseColor("+12345").has_value());
     CHECK(!parseColor("not_a_color").has_value());
 }
 

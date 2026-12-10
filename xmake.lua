@@ -43,6 +43,7 @@ target("Glow")
             "-Wno-pragma-system-header-outside-header",
             {tools = {"clang_cl"}}
         )
+        add_shflags("/PDBALTPATH:Glow.pdb", {force = true})
         set_toolchains("clang-cl")
     end
     add_packages("levilamina")

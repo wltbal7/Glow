@@ -443,7 +443,7 @@ void tickServer(Level& level) {
 
     for (auto const& hello : pending) {
         auto* player = network->_getServerPlayer(hello.network, hello.subId);
-        if (!player || !Update::canSendTo(*player)) continue;
+        if (!player) continue;
         const auto viewer = host::playerKey(*player);
         const auto key    = core::viewerIdentity(viewer);
         const auto old    = sessions.find(key);
@@ -460,8 +460,7 @@ void tickServer(Level& level) {
 
     for (auto const& queued : mutations) {
         auto* sender = network->_getServerPlayer(queued.network, queued.subId);
-        if (!sender || &sender->getLevel() != &level || !MarkReply::canSendTo(*sender)
-            || !MarkView::canSendTo(*sender)) {
+        if (!sender || &sender->getLevel() != &level) {
             continue;
         }
         const auto viewer = host::playerKey(*sender);
@@ -479,7 +478,7 @@ void tickServer(Level& level) {
     for (auto it = sessions.begin(); it != sessions.end();) {
         auto& session = it->second;
         auto* player  = network->_getServerPlayer(session.peer.network, session.peer.subId);
-        if (!player || !Update::canSendTo(*player)) {
+        if (!player) {
             it = sessions.erase(it);
             continue;
         }
@@ -497,9 +496,7 @@ void tickServer(Level& level) {
                 );
             }
             sendUpdate(*player, session, std::move(current));
-            if (MarkReply::canSendTo(*player) && MarkView::canSendTo(*player)) {
-                sendMarkView(*player, session, *rows);
-            }
+            sendMarkView(*player, session, *rows);
         }
         ++it;
     }

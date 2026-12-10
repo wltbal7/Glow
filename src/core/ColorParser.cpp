@@ -8,6 +8,23 @@
 #include <utility>
 
 namespace glow::core {
+namespace {
+
+constexpr bool isHexDigit(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+std::optional<GlowRgbV1> parseHex6(std::string_view hex) {
+    if (hex.size() != 6 || !std::ranges::all_of(hex, isHexDigit)) return std::nullopt;
+    uint32_t   value{};
+    const auto result = std::from_chars(hex.data(), hex.data() + hex.size(), value, 16);
+    if (result.ec == std::errc{} && result.ptr == hex.data() + hex.size()) {
+        return unpackRgb(value);
+    }
+    return std::nullopt;
+}
+
+} // namespace
 
 std::optional<GlowRgbV1> parseColor(std::string_view input) {
     while (!input.empty() && (input.front() == ' ' || input.front() == '\t')) input.remove_prefix(1);
@@ -19,12 +36,13 @@ std::optional<GlowRgbV1> parseColor(std::string_view input) {
     if (input.empty()) return std::nullopt;
 
     if (input.size() == 7 && input.front() == '#') {
-        uint32_t   value{};
-        const auto result = std::from_chars(input.data() + 1, input.data() + input.size(), value, 16);
-        if (result.ec == std::errc{} && result.ptr == input.data() + input.size()) {
-            return unpackRgb(value);
-        }
-        return std::nullopt;
+        return parseHex6(input.substr(1));
+    }
+    if (input.size() == 8 && input[0] == '0' && (input[1] == 'x' || input[1] == 'X')) {
+        return parseHex6(input.substr(2));
+    }
+    if (input.size() == 6) {
+        if (const auto rgb = parseHex6(input)) return rgb;
     }
 
     if (input.size() > 32) return std::nullopt;

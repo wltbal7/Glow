@@ -293,7 +293,8 @@ void updateSetting(
     }
 }
 
-constexpr std::string_view setUsage   = "Usage: /glow set <targets> <color> players <observers>";
+constexpr std::string_view setUsage =
+    "Usage: /glow set <targets> <color> players <observers> (quote \"#RRGGBB\", or use 0xRRGGBB / RRGGBB)";
 constexpr std::string_view clearUsage = "Usage: /glow clear <targets> players <observers>";
 
 std::string_view nextCommandWord(std::string_view& text) {
@@ -350,7 +351,7 @@ void registerCommands() {
             }
             const auto color = parseColor(params.color);
             if (!color) {
-                output.error("Glow color must be a supported name or #RRGGBB.");
+                output.error("Glow color must be a supported name, \"#RRGGBB\", 0xRRGGBB, or RRGGBB.");
                 return;
             }
             applySelection(origin, output, params, color);
