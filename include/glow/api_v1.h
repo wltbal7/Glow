@@ -1,0 +1,123 @@
+#pragma once
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * World-scoped player identity.
+ * Obtain from Player::getUuid() (first = uuid.a, second = uuid.b) in the active world.
+ * Both halves zero represents an invalid/empty player identity.
+ */
+typedef struct GlowPlayerKeyV1 {
+    uint64_t first;
+    uint64_t second;
+} GlowPlayerKeyV1;
+
+/**
+ * World-scoped target entity identity.
+ * - For non-player actors (GLOW_TARGET_ACTOR = 1): first = (uint64_t)Actor::getOrCreateUniqueID().rawID,
+ *   second = 0. Valid for the active world across chunk unloads and restarts until permanent removal.
+ * - For players (GLOW_TARGET_PLAYER = 2): first = uuid.a, second = uuid.b.
+ * - reserved must be zero.
+ * Do not pass transient runtime IDs or engine pointers across API calls or into persistent storage.
+ */
+typedef struct GlowTargetKeyV1 {
+    uint32_t kind;
+    uint32_t reserved;
+    uint64_t first;
+    uint64_t second;
+} GlowTargetKeyV1;
+
+typedef struct GlowRgbV1 {
+    uint8_t red;
+    uint8_t green;
+    uint8_t blue;
+} GlowRgbV1;
+
+enum {
+    GLOW_TARGET_ACTOR  = 1,
+    GLOW_TARGET_PLAYER = 2
+};
+
+enum {
+    GLOW_OK               = 0,
+    GLOW_NOT_FOUND        = 1,
+    GLOW_INVALID_ARGUMENT = 2,
+    GLOW_NO_WORLD         = 3,
+    GLOW_WRONG_THREAD     = 4,
+    GLOW_STORAGE_ERROR    = 5,
+    GLOW_QUEUED           = 6,
+    GLOW_DENIED           = 7,
+    GLOW_UNSUPPORTED      = 8,
+    GLOW_SYNC_PENDING     = 9,
+    GLOW_BUSY             = 10,
+    GLOW_SESSION_LOST     = 11,
+    GLOW_TIMEOUT          = 12
+};
+
+enum {
+    GLOW_ROLE_NONE      = 0,
+    GLOW_ROLE_AUTHORITY = 1,
+    GLOW_ROLE_REMOTE    = 2
+};
+
+enum {
+    GLOW_CAP_READ           = 1u << 0,
+    GLOW_CAP_LOCAL_WRITE    = 1u << 1,
+    GLOW_CAP_REMOTE_REQUEST = 1u << 2
+};
+
+enum {
+    GLOW_SYNC_UNAVAILABLE = 0,
+    GLOW_SYNC_WAITING     = 1,
+    GLOW_SYNC_READY       = 2
+};
+
+typedef struct GlowContextV1 {
+    uint32_t role;
+    uint32_t capabilities;
+    uint32_t sync;
+    uint32_t reserved;
+    /* Authenticated viewer identity in a remote session. Zero on local authority or outside a world. */
+    GlowPlayerKeyV1 viewer;
+} GlowContextV1;
+
+typedef struct GlowApiV1 {
+    uint32_t version;
+    uint32_t size;
+
+    /* Synchronous local authority mutations. Must be called on the active world's server/game thread.
+     * Repeating the same color or clearing an absent mark succeeds as a no-op (GLOW_OK). */
+    uint32_t (*set_mark)(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, GlowRgbV1 color);
+    uint32_t (*clear_mark)(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target);
+
+    /* Query current mark for (viewer, target).
+     * On a remote client, only queries matching the local authenticated viewer's synced replica are allowed. */
+    uint32_t (*get_mark)(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, GlowRgbV1* out_color);
+
+    /* Check api->size before reading fields beyond the V1 prefix. */
+    uint32_t (*get_context)(GlowContextV1* out_context);
+
+    /* Asynchronous remote mutations. Returns GLOW_QUEUED and assigns *out_request_id on acceptance.
+     * The authority validates sender permission (GameDirectors), online viewer, and world target. */
+    uint32_t (*request_set_mark)(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, GlowRgbV1 color, uint64_t* out_request_id);
+    uint32_t (*request_clear_mark)(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, uint64_t* out_request_id);
+
+    /* Polls an asynchronous request ID.
+     * Returns GLOW_OK and writes terminal status to *out_status once committed/rejected.
+     * Returns GLOW_QUEUED while still in flight.
+     * Note: GLOW_TIMEOUT or GLOW_SESSION_LOST means outcome is indeterminate; re-sync and read before retrying. */
+    uint32_t (*poll_result)(uint64_t request_id, uint32_t* out_status);
+} GlowApiV1;
+
+#if defined(_WIN32) && defined(GLOW_EXPORT_API)
+__declspec(dllexport)
+#endif
+GlowApiV1 const* glowGetApiV1(void);
+
+#ifdef __cplusplus
+}
+#endif
