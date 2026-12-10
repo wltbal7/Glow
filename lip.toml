@@ -1,12 +1,12 @@
 format = 4
 id = "github.com/wltbal7/Glow"
-version = "1.0.0"
+version = "1.1.0"
 
 [info]
 name = "Glow"
 description = "Per-observer entity outline mod for Minecraft Bedrock 1.26.60 (LeviLamina server + client)."
 tags = ["visual", "utility", "api"]
-logo = "https://avatars.githubusercontent.com/u/121443043"
+logo = "https://raw.githubusercontent.com/wltbal7/Glow/v{{version}}/docs/logo.svg"
 
 # The default variant has an entry for each side: the server build for servers and the client
 # build for clients, so Glow is installed as "github.com/wltbal7/Glow" on either side.

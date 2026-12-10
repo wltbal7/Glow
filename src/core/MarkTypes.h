@@ -3,6 +3,8 @@
 #include "glow/api_v1.h"
 
 #include <cstdint>
+#include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -12,6 +14,7 @@ inline constexpr uint32_t kMinMaxTargets     = 1;
 inline constexpr uint32_t kMaxMaxTargets     = 254;
 inline constexpr uint32_t kDefaultMaxTargets = 32;
 inline constexpr uint32_t kEraseMarkSentinel = 0x01000000u;
+inline constexpr size_t   kMaxTagRuleLength  = 128;
 
 struct OutlineSettings {
     bool     darkEdge{true};
@@ -31,6 +34,22 @@ struct StoredMark {
     GlowRgbV1       color{};
 };
 
+struct TagRuleKey {
+    GlowPlayerKeyV1 viewer{};
+    std::string     tag;
+};
+
+struct StoredTagRule {
+    GlowPlayerKeyV1 viewer{};
+    std::string     tag;
+    GlowRgbV1       color{};
+
+    bool operator==(StoredTagRule const& other) const noexcept {
+        return viewer.first == other.viewer.first && viewer.second == other.viewer.second && tag == other.tag
+            && color.red == other.color.red && color.green == other.color.green && color.blue == other.color.blue;
+    }
+};
+
 struct ResolvedMark {
     int64_t   actor{};
     uint64_t  runtimeId{};
@@ -48,8 +67,25 @@ constexpr TargetIdentity targetIdentity(GlowTargetKeyV1 target) noexcept {
     return {target.kind, target.first, target.second};
 }
 
+constexpr bool isWildcardPlayerKey(GlowPlayerKeyV1 viewer) noexcept {
+    return viewer.first == 0 && viewer.second == 0;
+}
+
 constexpr bool isValidPlayerKey(GlowPlayerKeyV1 viewer) noexcept {
     return viewer.first != 0 || viewer.second != 0;
+}
+
+constexpr bool isValidTagName(std::string_view tag) noexcept {
+    if (tag.empty() || tag.size() > kMaxTagRuleLength) return false;
+    if (tag.front() == ' ' || tag.back() == ' ') return false;
+    for (unsigned char ch : tag) {
+        if (ch < 0x20u || ch == 0x7Fu) return false;
+    }
+    return true;
+}
+
+constexpr bool isValidTagRuleKey(TagRuleKey const& rule) noexcept {
+    return (isWildcardPlayerKey(rule.viewer) || isValidPlayerKey(rule.viewer)) && isValidTagName(rule.tag);
 }
 
 constexpr bool isValidTargetKey(GlowTargetKeyV1 target) noexcept {

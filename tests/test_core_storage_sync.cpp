@@ -1,3 +1,4 @@
+#include "core/ClientStyleConfig.h"
 #include "core/ColorParser.h"
 #include "core/MarkTypes.h"
 #include "core/Selection.h"
@@ -5,6 +6,8 @@
 #include "host/MarkStorage.h"
 
 #include <winsqlite/winsqlite3.h>
+
+#include <array>
 
 #include <chrono>
 #include <cmath>
@@ -317,6 +320,189 @@ void testSyncCodec() {
     CHECK(diff.size() == 3);
 }
 
+void testTagRules() {
+    namespace fs = std::filesystem;
+    using namespace glow::host;
+    using namespace glow::core;
+
+    const fs::path root = fs::temp_directory_path() / "glowbe_unit_test_tag_rules";
+    fs::remove_all(root);
+    const fs::path worldMigrated = root / "worldMigrated";
+    const fs::path worldFresh    = root / "worldFresh";
+    fs::create_directories(worldMigrated / "glow");
+    fs::create_directories(worldFresh);
+
+    const GlowPlayerKeyV1 alex{1, 100};
+    const GlowPlayerKeyV1 sam{2, 200};
+    const GlowPlayerKeyV1 all{};
+    const GlowTargetKeyV1 mob1{GLOW_TARGET_ACTOR, 0, 555, 0};
+    const GlowRgbV1       red{255, 0, 0};
+    const GlowRgbV1       cyan{0, 255, 255};
+    const GlowRgbV1       gold{255, 215, 0};
+    const GlowRgbV1       lime{50, 255, 50};
+
+    // 1. Simulate legacy v1.0.0 SQLite database at PRAGMA user_version = 2 -> automatic upgrade to 3
+    {
+        sqlite3* db{};
+        const auto dbPath = (worldMigrated / "glow" / "state.sqlite3").u8string();
+        CHECK(sqlite3_open_v2(reinterpret_cast<char const*>(dbPath.c_str()), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_exec(
+            db,
+            "CREATE TABLE marks (viewer_a INTEGER NOT NULL, viewer_b INTEGER NOT NULL, target_kind INTEGER NOT NULL,"
+            "target_a INTEGER NOT NULL, target_b INTEGER NOT NULL, rgb INTEGER NOT NULL CHECK(rgb BETWEEN 0 AND 16777215),"
+            "PRIMARY KEY(viewer_a, viewer_b, target_kind, target_a, target_b)) WITHOUT ROWID;"
+            "CREATE INDEX marks_by_target ON marks(target_kind,target_a,target_b);"
+            "CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1),dark_edge INTEGER NOT NULL CHECK(dark_edge IN (0,1)),"
+            "halo INTEGER NOT NULL CHECK(halo IN (0,1)),max_targets INTEGER NOT NULL CHECK(max_targets BETWEEN 1 AND 254));"
+            "INSERT INTO settings VALUES (1,0,1,48);"
+            "CREATE TABLE glow_database_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1),part_a INTEGER NOT NULL,part_b INTEGER NOT NULL);"
+            "INSERT INTO glow_database_identity VALUES (1,123,456);"
+            "INSERT INTO marks VALUES (1,100,1,555,0,16711680);"
+            "PRAGMA user_version=2;",
+            nullptr,
+            nullptr,
+            nullptr
+        ) == SQLITE_OK);
+        sqlite3_close(db);
+
+        MarkStorage store;
+        store.reset(worldMigrated);
+        CHECK(store.ensureOpen());
+        CHECK(store.settings().darkEdge == false);
+        CHECK(store.settings().halo == true);
+        CHECK(store.settings().maxTargets == 48);
+        GlowRgbV1 readBack{};
+        CHECK(store.readMark(alex, mob1, &readBack) == GLOW_OK && packRgb(readBack) == packRgb(red));
+
+        // Verify user_version upgraded to 3 cleanly
+        sqlite3_stmt* verStmt{};
+        sqlite3*      ro{};
+        CHECK(sqlite3_open_v2(reinterpret_cast<char const*>(dbPath.c_str()), &ro, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_prepare_v2(ro, "PRAGMA user_version", -1, &verStmt, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(verStmt) == SQLITE_ROW && sqlite3_column_int(verStmt, 0) == 3);
+        sqlite3_finalize(verStmt);
+        sqlite3_close(ro);
+        store.close();
+    }
+
+    // 2. Fresh DB rules CRUD, validation, deterministic precedence & persistence
+    {
+        MarkStorage store;
+        store.reset(worldFresh);
+        CHECK(store.ensureOpen());
+        CHECK(!store.hasTagRules());
+
+        // Validation rejections
+        CHECK(store.mutateTagRules(std::array{TagRuleKey{all, ""}}, red) == GLOW_INVALID_ARGUMENT);
+        CHECK(store.mutateTagRules(std::array{TagRuleKey{all, " lead"}}, red) == GLOW_INVALID_ARGUMENT);
+        CHECK(store.mutateTagRules(std::array{TagRuleKey{all, "trail "}}, red) == GLOW_INVALID_ARGUMENT);
+        CHECK(store.mutateTagRules(std::array{TagRuleKey{all, "bad\ntag"}}, red) == GLOW_INVALID_ARGUMENT);
+        CHECK(store.mutateTagRules(std::array{TagRuleKey{all, std::string(kMaxTagRuleLength + 1, 'a')}}, red) == GLOW_INVALID_ARGUMENT);
+
+        size_t changed = 99;
+        CHECK(store.mutateTagRules(std::array{TagRuleKey{all, "boss"}}, gold, &changed) == GLOW_OK && changed == 1);
+        CHECK(store.mutateTagRules(std::array{TagRuleKey{all, "boss"}}, gold, &changed) == GLOW_OK && changed == 0);
+        CHECK(store.mutateTagRules(std::array{TagRuleKey{all, "alpha"}}, lime, &changed) == GLOW_OK && changed == 1);
+        CHECK(store.mutateTagRules(std::array{TagRuleKey{alex, "vip"}}, cyan, &changed) == GLOW_OK && changed == 1);
+        CHECK(store.hasTagRules());
+
+        // Viewer rule overrides global rule; lexicographical tie-break for multiple matching global rules
+        std::array<std::string, 2> tagsBoth{"boss", "vip"};
+        auto alexBoth = store.matchTagRule(alex, tagsBoth);
+        CHECK(alexBoth && packRgb(*alexBoth) == packRgb(cyan));
+        auto samBoth = store.matchTagRule(sam, tagsBoth);
+        CHECK(samBoth && packRgb(*samBoth) == packRgb(gold));
+
+        std::array<std::string, 2> tagsReverseOrder{"boss", "alpha"};
+        auto snap = store.snapshotTagRules(sam);
+        auto snapHit = MarkStorage::matchTagRuleSnapshot(snap, tagsReverseOrder);
+        CHECK(snapHit && packRgb(*snapHit) == packRgb(lime)); // "alpha" < "boss"
+
+        std::array<std::string, 1> unmatched{"other"};
+        CHECK(!store.matchTagRule(alex, unmatched).has_value());
+        store.close();
+    }
+
+    // Reopen fresh DB -> verify rules survive restart and can be deleted cleanly
+    {
+        MarkStorage store;
+        store.reset(worldFresh);
+        CHECK(store.ensureOpen());
+        auto allRules = store.loadAllTagRules();
+        CHECK(allRules && allRules->size() == 3);
+        std::array<std::string, 1> vipTag{"vip"};
+        CHECK(store.matchTagRule(alex, vipTag).has_value());
+
+        size_t changed = 99;
+        CHECK(store.mutateTagRules(std::array{TagRuleKey{alex, "vip"}}, std::nullopt, &changed) == GLOW_OK && changed == 1);
+        CHECK(store.mutateTagRules(std::array{TagRuleKey{alex, "vip"}}, std::nullopt, &changed) == GLOW_OK && changed == 0);
+        CHECK(!store.matchTagRule(alex, vipTag).has_value());
+        store.close();
+    }
+
+    fs::remove_all(root);
+}
+
+void testClientStyleConfig() {
+    using namespace glow::core;
+    ClientStyleConfig defaults{};
+    CHECK(defaults.version == 1);
+    CHECK(defaults.widthScale == 1.0f);
+    CHECK(defaults.haloIntensity == 1.0f);
+    CHECK(defaults.darkEdge == StyleOverride::Auto);
+    CHECK(defaults.halo == StyleOverride::Auto);
+
+    ClientStyleConfig custom{1, 1.75f, 0.25f, StyleOverride::Off, StyleOverride::On};
+    const auto        json = serializeClientStyleJson(custom);
+    ClientStyleConfig roundTrip{};
+    CHECK(parseClientStyleJson(json, roundTrip));
+    CHECK(std::abs(roundTrip.widthScale - 1.75f) < 0.001f);
+    CHECK(std::abs(roundTrip.haloIntensity - 0.25f) < 0.001f);
+    CHECK(roundTrip.darkEdge == StyleOverride::Off);
+    CHECK(roundTrip.halo == StyleOverride::On);
+
+    // Override resolution
+    OutlineSettings world{true, false, 32};
+    OutlineSettings effective = applyClientStyleOverrides(world, roundTrip);
+    CHECK(effective.darkEdge == false);
+    CHECK(effective.halo == true);
+    CHECK(effective.maxTargets == 32);
+
+    OutlineSettings autoResolved = applyClientStyleOverrides(world, defaults);
+    CHECK(autoResolved == world);
+
+    // Clamping + NaN + unknown fields
+    ClientStyleConfig extreme{};
+    extreme.widthScale    = 9.0f;
+    extreme.haloIntensity = -3.0f;
+    extreme               = sanitizeClientStyle(extreme);
+    CHECK(extreme.widthScale == kMaxWidthScale);
+    CHECK(extreme.haloIntensity == kMinHaloIntensity);
+
+    extreme.widthScale    = std::numeric_limits<float>::quiet_NaN();
+    extreme.haloIntensity = std::numeric_limits<float>::infinity();
+    extreme               = sanitizeClientStyle(extreme);
+    CHECK(extreme.widthScale == 1.0f);
+    CHECK(extreme.haloIntensity == 1.0f);
+
+    ClientStyleConfig withExtra{};
+    CHECK(parseClientStyleJson(
+        "\xEF\xBB\xBF{\"version\": 1, \"widthScale\": 10.0, \"haloIntensity\": -1.0, "
+        "\"darkEdge\": \"ON\", \"halo\": \"Auto\", \"extra\": {\"nested\": [1, true, null]}}",
+        withExtra
+    ));
+    CHECK(withExtra.widthScale == kMaxWidthScale);
+    CHECK(withExtra.haloIntensity == kMinHaloIntensity);
+    CHECK(withExtra.darkEdge == StyleOverride::On);
+    CHECK(withExtra.halo == StyleOverride::Auto);
+
+    // Reject malformed inputs
+    ClientStyleConfig rejected{};
+    CHECK(!parseClientStyleJson("{", rejected));
+    CHECK(!parseClientStyleJson("{\"darkEdge\": \"maybe\"}", rejected));
+    CHECK(!parseClientStyleJson("{\"widthScale\": 1.0} trailing", rejected));
+}
+
 } // namespace
 
 int main() {
@@ -324,6 +510,8 @@ int main() {
     testSelection();
     testStorageAndJournals();
     testSyncCodec();
+    testTagRules();
+    testClientStyleConfig();
     if (gFailures == 0) {
         std::cout << "[PASS] All core, storage, and sync tests passed.\n";
         return 0;

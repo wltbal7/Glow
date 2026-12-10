@@ -33,6 +33,12 @@ uint32_t readMark(GlowPlayerKeyV1, GlowTargetKeyV1, GlowRgbV1*);
 
 std::optional<std::vector<core::StoredMark>> loadMarks(Level&, GlowPlayerKeyV1);
 std::vector<core::ResolvedMark>              resolveMarks(Level&, std::span<core::StoredMark const>, Player const*);
+std::vector<core::ResolvedMark> resolveEffectiveMarks(
+    Level&,
+    GlowPlayerKeyV1,
+    std::span<core::StoredMark const>,
+    Player const* dimensionObserver = nullptr
+);
 std::vector<core::ResolvedMark> resolveMarks(Level&, GlowPlayerKeyV1, Player const* dimensionObserver = nullptr);
 
 } // namespace glow::host

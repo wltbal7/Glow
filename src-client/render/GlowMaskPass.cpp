@@ -129,7 +129,7 @@ HRESULT createOutlineCompositePipeline(
         params[0].DescriptorTable  = {1, &range};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         params[1].ParameterType    = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[1].Constants        = {0, 0, 4}; // OutlineParams (b0)
+        params[1].Constants        = {0, 0, 6}; // OutlineParams (b0)
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         params[2].ParameterType    = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[2].Descriptor       = {2, 0}; // OutlinePalette (b2)
@@ -277,7 +277,7 @@ HRESULT GlowMaskPass::initialize(
     D3D12_SHADER_BYTECODE                       tilesPixel,
     D3D12_SHADER_BYTECODE                       queueTilesCompute,
     D3D12_SHADER_BYTECODE                       outlineTileVertex,
-    std::array<D3D12_SHADER_BYTECODE, 4> const& outlinePixels,
+    std::array<D3D12_SHADER_BYTECODE, 8> const& outlinePixels,
     DXGI_FORMAT                                 coverageFormat
 ) {
     if (width == 0 || height == 0 || ready()) return E_INVALIDARG;
@@ -513,8 +513,15 @@ void GlowMaskPass::composite(
     bool                        reverseDepth,
     bool                        darkEdge,
     bool                        halo,
-    std::array<float, 2>        widthProjection
+    std::array<float, 2>        widthProjection,
+    float                       widthScale,
+    float                       haloIntensity
 ) const {
+    const float clampedWidthScale    = std::clamp(widthScale, 0.5f, 2.0f);
+    const float clampedHaloIntensity = std::clamp(haloIntensity, 0.0f, 2.0f);
+    const UINT  maxLineR             = clampedWidthScale > 1.5f ? 4u : (clampedWidthScale > 1.0f ? 3u : 2u);
+    const UINT  maxRadius            = halo ? (maxLineR + 2u) : (darkEdge ? (maxLineR + 1u) : maxLineR);
+
     transition(list, *mCoverage.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     transition(list, *mDepth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
@@ -541,7 +548,6 @@ void GlowMaskPass::composite(
     transition(list, *mWorklist.Get(), worklistReadState, D3D12_RESOURCE_STATE_COPY_DEST);
     list.CopyBufferRegion(mWorklist.Get(), 0, mEmptyDraw.Get(), 0, sizeof(D3D12_DRAW_ARGUMENTS));
     transition(list, *mWorklist.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    const UINT maxRadius = halo ? 4u : (darkEdge ? 3u : 2u);
     list.SetPipelineState(mQueueTilesPipeline.Get());
     list.SetComputeRootSignature(mQueueTilesRoot.Get());
     list.SetComputeRootDescriptorTable(0, mTileMapView);
@@ -561,7 +567,8 @@ void GlowMaskPass::composite(
     list.RSSetScissorRects(1, &scissor);
     list.OMSetRenderTargets(1, &sceneTarget, FALSE, nullptr);
 
-    const unsigned style = static_cast<unsigned>(darkEdge) | (static_cast<unsigned>(halo) << 1u);
+    const unsigned style = (clampedWidthScale > 1.0f ? 4u : 0u) | static_cast<unsigned>(darkEdge)
+                         | (static_cast<unsigned>(halo) << 1u);
     list.SetPipelineState(mOutlinePipelines[style].Get());
     list.SetGraphicsRootSignature(mOutlineRoot.Get());
 
@@ -570,11 +577,13 @@ void GlowMaskPass::composite(
         float widthBias;
         float widthSlope;
         UINT  maxOwner;
-    } outlineParams{reverseDepth ? 1u : 0u, widthProjection[0], widthProjection[1], kMaxOwners};
+        float widthScale;
+        float haloIntensity;
+    } outlineParams{reverseDepth ? 1u : 0u, widthProjection[0], widthProjection[1], kMaxOwners, clampedWidthScale, clampedHaloIntensity};
     const UINT surfaceSize[]{width(), height()};
 
     list.SetGraphicsRootDescriptorTable(0, mCompositeView);
-    list.SetGraphicsRoot32BitConstants(1, 4, &outlineParams, 0);
+    list.SetGraphicsRoot32BitConstants(1, 6, &outlineParams, 0);
     list.SetGraphicsRootConstantBufferView(2, mPaletteUpload->GetGPUVirtualAddress() + slot * paletteStrideBytes);
     list.SetGraphicsRootShaderResourceView(3, mWorklist->GetGPUVirtualAddress());
     list.SetGraphicsRoot32BitConstants(4, 2, surfaceSize, 0);

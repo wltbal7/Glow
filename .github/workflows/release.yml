@@ -1,0 +1,207 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  validate-version:
+    name: Validate Tag & Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          XMAKE_VER=$(sed -n 's/^local glow_version = "\([^"]*\)"/\1/p' xmake.lua | head -n1)
+          LIP_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' lip.toml | head -n1)
+          if [[ -z "$XMAKE_VER" || "$XMAKE_VER" != "$LIP_VER" ]]; then
+            echo "Version mismatch: xmake.lua='$XMAKE_VER', lip.toml='$LIP_VER'" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "$TAG" != "v${XMAKE_VER}" ]]; then
+              echo "Git tag '$TAG' does not match v${XMAKE_VER}" >&2
+              exit 1
+            fi
+          else
+            TAG="v${XMAKE_VER}"
+          fi
+          echo "version=${XMAKE_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  unit-tests:
+    name: Shaders & Offline Tests
+    needs: validate-version
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup LLVM 22
+        uses: ZhongRuoyu/setup-llvm@v0
+        with:
+          llvm-version: 22
+
+      - name: Setup MSVC x64 Environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Compile HLSL Shaders (-WX)
+        run: |
+          & tools/compile_shaders.ps1
+
+      - name: Build and Run Offline Tests
+        run: |
+          New-Item -ItemType Directory -Path tests/build -Force | Out-Null
+          clang-cl /nologo /std:c++20 /O2 /W4 /WX /wd4100 /EHsc `
+            /Iinclude /Isrc `
+            tests/test_core_storage_sync.cpp src/core/ColorParser.cpp src/host/MarkStorage.cpp `
+            /Fe:tests/build/test_core_storage_sync.exe /link winsqlite3.lib
+          if ($LASTEXITCODE -ne 0) { throw "Failed compiling test_core_storage_sync.cpp" }
+          & tests/build/test_core_storage_sync.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_core_storage_sync.exe failed" }
+
+          clang-cl /nologo /std:c++20 /O2 /W4 /WX /wd4100 /EHsc `
+            /Iinclude /Isrc /Isrc-client `
+            tests/test_d3d12_mask.cpp src-client/render/GlowMaskPass.cpp `
+            /Fe:tests/build/test_d3d12_mask.exe /link d3d12.lib dxgi.lib d3dcompiler.lib
+          if ($LASTEXITCODE -ne 0) { throw "Failed compiling test_d3d12_mask.cpp" }
+          & tests/build/test_d3d12_mask.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_d3d12_mask.exe failed" }
+
+  build:
+    name: Build (${{ matrix.target_type }})
+    needs: validate-version
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+      matrix:
+        target_type:
+          - server
+          - client
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/AppData/Local/.xmake
+          key: xmake-${{ matrix.target_type }}-${{ hashFiles('xmake.lua') }}
+          restore-keys: |
+            xmake-${{ matrix.target_type }}-
+
+      - name: Setup LLVM 22
+        uses: ZhongRuoyu/setup-llvm@v0
+        with:
+          llvm-version: 22
+
+      - name: Setup MSVC x64 Environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Update xmake repositories
+        run: xmake repo -u
+
+      - name: Configure and Build (${{ matrix.target_type }})
+        run: |
+          xmake f -p windows -a x64 -m release --toolchain=clang-cl --target_type=${{ matrix.target_type }} -y
+          if ($LASTEXITCODE -ne 0) { throw "xmake f failed" }
+          xmake -y
+          if ($LASTEXITCODE -ne 0) { throw "xmake build failed" }
+
+      - name: Package and Verify Binary Hygiene
+        run: |
+          $zipPath = "dist/Glow-26.60-${{ matrix.target_type }}-win-x64.zip"
+          & tools/package.ps1 -Platform ${{ matrix.target_type }} -BuildRoot . -OutputPath $zipPath
+
+          $dll = 'bin/Glow/Glow.dll'
+          $exports = (& dumpbin /nologo /exports $dll) -join "`n"
+          if ($exports -notmatch '\bglowGetApiV1\b') {
+            throw "Missing glowGetApiV1 export in $dll"
+          }
+
+          $bytes = [System.IO.File]::ReadAllBytes($dll)
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
+          if ($ascii -notmatch 'Glow\.pdb') {
+            throw "Expected sanitized Glow.pdb CodeView reference missing in $dll"
+          }
+          $pathRegex = '[A-Za-z]:\\(?:[A-Za-z0-9_.\- ]{2,}\\)+[A-Za-z0-9_.\- ]*'
+          $asciiHits = @([regex]::Matches($ascii, $pathRegex) | ForEach-Object { $_.Value })
+          $utf16Hits = @([regex]::Matches($utf16, $pathRegex) | ForEach-Object { $_.Value })
+          if ($asciiHits.Count -gt 0 -or $utf16Hits.Count -gt 0) {
+            throw "Embedded local path detected in ${dll}: $($asciiHits + $utf16Hits -join ', ')"
+          }
+
+          New-Item -ItemType Directory -Path "release-out/${{ matrix.target_type }}/Glow" -Force | Out-Null
+          Copy-Item -LiteralPath $zipPath -Destination "release-out/"
+          Copy-Item -LiteralPath $dll -Destination "release-out/${{ matrix.target_type }}/Glow/Glow.dll"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Glow-${{ matrix.target_type }}-win-x64
+          path: release-out/
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - validate-version
+      - unit-tests
+      - build
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: Glow-*-win-x64
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate Checksums & Extract Changelog
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.validate-version.outputs.version }}"
+          (
+            cd release-assets
+            sha256sum Glow-26.60-server-win-x64.zip Glow-26.60-client-win-x64.zip server/Glow/Glow.dll client/Glow/Glow.dll
+          ) > release-assets/SHA256SUMS.txt
+          cat release-assets/SHA256SUMS.txt
+
+          awk -v ver="$VER" '
+            $0 ~ "^## \\[" ver "\\]" { capture=1; next }
+            capture && $0 ~ "^## \\[" { exit }
+            capture { print }
+          ' CHANGELOG.md > release-notes.md
+
+          if [[ ! -s release-notes.md ]]; then
+            echo "Release v${VER}" > release-notes.md
+          fi
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.validate-version.outputs.tag }}
+          name: Glow ${{ needs.validate-version.outputs.tag }}
+          body_path: release-notes.md
+          files: |
+            release-assets/Glow-26.60-server-win-x64.zip
+            release-assets/Glow-26.60-client-win-x64.zip
+            release-assets/SHA256SUMS.txt

@@ -177,11 +177,15 @@ void recordQuad(
 
 bool initPass(TestDevice& td, GlowMaskPass& pass, UINT w, UINT h, bool reverseDepth) {
     using namespace glow::render;
-    const std::array<D3D12_SHADER_BYTECODE, 4> outlines{{
+    const std::array<D3D12_SHADER_BYTECODE, 8> outlines{{
         {outlinePixel, sizeof(outlinePixel)},
         {outlinePixelDark, sizeof(outlinePixelDark)},
         {outlinePixelHalo, sizeof(outlinePixelHalo)},
         {outlinePixelDarkHalo, sizeof(outlinePixelDarkHalo)},
+        {outlinePixelWide, sizeof(outlinePixelWide)},
+        {outlinePixelDarkWide, sizeof(outlinePixelDarkWide)},
+        {outlinePixelHaloWide, sizeof(outlinePixelHaloWide)},
+        {outlinePixelDarkHaloWide, sizeof(outlinePixelDarkHaloWide)},
     }};
     return SUCCEEDED(pass.initialize(
         *td.device.Get(),
@@ -262,7 +266,8 @@ void runCorrectnessSuite(TestDevice& td, char const* label) {
     td.device->CreateRenderTargetView(sceneRt.Get(), nullptr, sceneRtv);
 
     auto renderAndRead = [&](GlowMaskPass& pass, std::vector<DrawQuad> const& quads, std::array<UINT, 256> const& palette,
-                             bool revDepth, bool darkEdge, bool halo, std::array<float, 2> widthProj) {
+                             bool revDepth, bool darkEdge, bool halo, std::array<float, 2> widthProj,
+                             float widthScale = 1.0f, float haloIntensity = 1.0f) {
         td.alloc->Reset();
         td.list->Reset(td.alloc.Get(), nullptr);
 
@@ -292,7 +297,7 @@ void runCorrectnessSuite(TestDevice& td, char const* label) {
         td.list->SetGraphicsRootSignature(td.drawRoot.Get());
         for (auto const& q : quads) recordQuad(*td.list.Get(), W, H, q);
 
-        pass.composite(*td.list.Get(), sceneRtv, palette, revDepth, darkEdge, halo, widthProj);
+        pass.composite(*td.list.Get(), sceneRtv, palette, revDepth, darkEdge, halo, widthProj, widthScale, haloIntensity);
 
         transition(*td.list.Get(), *sceneRt.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION rbDst{};
@@ -417,6 +422,39 @@ void runCorrectnessSuite(TestDevice& td, char const* label) {
     CHECK(imgNF[50 * W + 128] == wallPixels[50 * W + 128]);
     // 1px out from far entity (x=129, y=50) is still visible with sub-pixel coverage!
     CHECK(imgNF[50 * W + 129] != wallPixels[50 * W + 129]);
+
+    // 4. Client WidthScale (0.5x thinner, 2.0x thicker out to 4..6 px) & HaloIntensity modulation
+    {
+        auto imgWideLine = renderAndRead(passFwd, skeletonAndSolid, palette, false, false, false, {2.0f, 0.0f}, 2.0f, 1.0f);
+        // At WidthScale=2.0 with nWidth=4.0: 4px out from solid block x=140 -> x=136 is solid cyan, x=135 is untouched wall
+        CHECK(isCyanish(imgWideLine[180 * W + 136]));
+        CHECK(imgWideLine[180 * W + 135] == wallPixels[180 * W + 135]);
+        // Interior tiles of [140..220, 140..220] remain untouched
+        CHECK(imgWideLine[180 * W + 180] == wallPixels[180 * W + 180]);
+
+        auto imgWideAll = renderAndRead(passFwd, skeletonAndSolid, palette, false, true, true, {2.0f, 0.0f}, 2.0f, 1.0f);
+        // With darkEdge + halo at 2.0x width: r5 (x=135) has dark edge, r6 (x=134) has halo, r7 (x=133) is untouched wall
+        CHECK(imgWideAll[180 * W + 135] != wallPixels[180 * W + 135]);
+        CHECK(imgWideAll[180 * W + 134] != wallPixels[180 * W + 134]);
+        CHECK(imgWideAll[180 * W + 133] == wallPixels[180 * W + 133]);
+
+        auto imgThin = renderAndRead(passFwd, skeletonAndSolid, palette, false, false, false, {1.5f, 0.0f}, 0.5f, 1.0f);
+        // At WidthScale=0.5 with nWidth=0.75: 1px out (x=139) is modified, 2px out (x=138) is untouched wall
+        CHECK(imgThin[180 * W + 139] != wallPixels[180 * W + 139]);
+        CHECK(imgThin[180 * W + 138] == wallPixels[180 * W + 138]);
+
+        auto channelSum = [&](uint32_t rgba) {
+            auto [r, g, b] = pixelRgb(rgba);
+            return r + g + b;
+        };
+        auto imgHaloZero   = renderAndRead(passFwd, skeletonAndSolid, palette, false, false, true, {2.0f, 0.0f}, 1.0f, 0.0f);
+        auto imgHaloNormal = renderAndRead(passFwd, skeletonAndSolid, palette, false, false, true, {2.0f, 0.0f}, 1.0f, 1.0f);
+        auto imgHaloBoost  = renderAndRead(passFwd, skeletonAndSolid, palette, false, false, true, {2.0f, 0.0f}, 1.0f, 2.0f);
+        // At x=136 (4px out, halo-only ring) over dark wall, HaloIntensity controls tint monotonically
+        CHECK(imgHaloZero[180 * W + 136] == wallPixels[180 * W + 136]);
+        CHECK(channelSum(imgHaloNormal[180 * W + 136]) > channelSum(imgHaloZero[180 * W + 136]));
+        CHECK(channelSum(imgHaloBoost[180 * W + 136]) > channelSum(imgHaloNormal[180 * W + 136]));
+    }
 }
 
 void runGpuBenchmark(TestDevice& td) {
@@ -572,5 +610,10 @@ int main() {
         hw.Reset();
     }
 
-    return gFailures == 0 ? 0 : 1;
+    if (gFailures == 0) {
+        std::cout << "[PASS] All D3D12 mask checks passed.\n";
+        return 0;
+    }
+    std::cerr << "[FAIL] " << gFailures << " check(s) failed.\n";
+    return 1;
 }

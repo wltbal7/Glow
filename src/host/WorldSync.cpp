@@ -489,7 +489,7 @@ void tickServer(Level& level) {
         }
         if (auto const rows = host::loadMarks(level, viewer)) {
             core::RuntimeWorldView current{host::outlineSettings(), {}};
-            for (auto const& mark : host::resolveMarks(level, *rows, player)) {
+            for (auto const& mark : host::resolveEffectiveMarks(level, viewer, *rows, player)) {
                 current.marks.emplace(
                     mark.actor,
                     core::RuntimeBinding{mark.runtimeId, core::packRgb(mark.color)}

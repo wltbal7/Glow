@@ -6,7 +6,13 @@ param(
 $ErrorActionPreference = 'Stop'
 
 if (-not (Test-Path -LiteralPath $DxcPath)) {
-    throw "dxc.exe not found at $DxcPath"
+    $discovered = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe' -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+    if (-not $discovered) {
+        throw "dxc.exe not found at $DxcPath or Windows Kits 10 bin directory"
+    }
+    $DxcPath = $discovered
 }
 
 $repoRoot  = Split-Path -Parent $PSScriptRoot
@@ -21,10 +27,14 @@ $specs = @(
     @{ Name = 'buildEntityTiles';         File = 'BuildEntityTilesPS.hlsl';   Profile = 'ps_6_0'; Defines = @() },
     @{ Name = 'queueOutlineTiles';        File = 'QueueOutlineTilesCS.hlsl';  Profile = 'cs_6_0'; Defines = @() },
     @{ Name = 'outlineTileVertex';        File = 'OutlineTileVS.hlsl';        Profile = 'vs_6_0'; Defines = @() },
-    @{ Name = 'outlinePixel';             File = 'OutlineCompositePS.hlsl';   Profile = 'ps_6_0'; Defines = @('OUTLINE_DARK_EDGE=0', 'OUTLINE_HALO=0') },
-    @{ Name = 'outlinePixelDark';         File = 'OutlineCompositePS.hlsl';   Profile = 'ps_6_0'; Defines = @('OUTLINE_DARK_EDGE=1', 'OUTLINE_HALO=0') },
-    @{ Name = 'outlinePixelHalo';         File = 'OutlineCompositePS.hlsl';   Profile = 'ps_6_0'; Defines = @('OUTLINE_DARK_EDGE=0', 'OUTLINE_HALO=1') },
-    @{ Name = 'outlinePixelDarkHalo';     File = 'OutlineCompositePS.hlsl';   Profile = 'ps_6_0'; Defines = @('OUTLINE_DARK_EDGE=1', 'OUTLINE_HALO=1') }
+    @{ Name = 'outlinePixel';             File = 'OutlineCompositePS.hlsl';   Profile = 'ps_6_0'; Defines = @('OUTLINE_DARK_EDGE=0', 'OUTLINE_HALO=0', 'OUTLINE_WIDE=0') },
+    @{ Name = 'outlinePixelDark';         File = 'OutlineCompositePS.hlsl';   Profile = 'ps_6_0'; Defines = @('OUTLINE_DARK_EDGE=1', 'OUTLINE_HALO=0', 'OUTLINE_WIDE=0') },
+    @{ Name = 'outlinePixelHalo';         File = 'OutlineCompositePS.hlsl';   Profile = 'ps_6_0'; Defines = @('OUTLINE_DARK_EDGE=0', 'OUTLINE_HALO=1', 'OUTLINE_WIDE=0') },
+    @{ Name = 'outlinePixelDarkHalo';     File = 'OutlineCompositePS.hlsl';   Profile = 'ps_6_0'; Defines = @('OUTLINE_DARK_EDGE=1', 'OUTLINE_HALO=1', 'OUTLINE_WIDE=0') },
+    @{ Name = 'outlinePixelWide';         File = 'OutlineCompositePS.hlsl';   Profile = 'ps_6_0'; Defines = @('OUTLINE_DARK_EDGE=0', 'OUTLINE_HALO=0', 'OUTLINE_WIDE=1') },
+    @{ Name = 'outlinePixelDarkWide';     File = 'OutlineCompositePS.hlsl';   Profile = 'ps_6_0'; Defines = @('OUTLINE_DARK_EDGE=1', 'OUTLINE_HALO=0', 'OUTLINE_WIDE=1') },
+    @{ Name = 'outlinePixelHaloWide';     File = 'OutlineCompositePS.hlsl';   Profile = 'ps_6_0'; Defines = @('OUTLINE_DARK_EDGE=0', 'OUTLINE_HALO=1', 'OUTLINE_WIDE=1') },
+    @{ Name = 'outlinePixelDarkHaloWide'; File = 'OutlineCompositePS.hlsl';   Profile = 'ps_6_0'; Defines = @('OUTLINE_DARK_EDGE=1', 'OUTLINE_HALO=1', 'OUTLINE_WIDE=1') }
 )
 
 try {

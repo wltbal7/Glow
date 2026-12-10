@@ -1,5 +1,6 @@
 #include "render/GlowMaskInternal.h"
 
+#include "ClientStyleStore.h"
 #include "render/GlowShaderBytes.inc"
 
 #include <fmt/format.h>
@@ -240,11 +241,15 @@ bool initializeMask(
     const D3D12_DESCRIPTOR_HEAP_DESC targetInfo{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     auto status = device->CreateDescriptorHeap(&targetInfo, IID_PPV_ARGS(&outline.compositeTarget));
     if (SUCCEEDED(status)) {
-        const std::array<D3D12_SHADER_BYTECODE, 4> outlines{{
+        const std::array<D3D12_SHADER_BYTECODE, 8> outlines{{
             {outlinePixel, sizeof(outlinePixel)},
             {outlinePixelDark, sizeof(outlinePixelDark)},
             {outlinePixelHalo, sizeof(outlinePixelHalo)},
             {outlinePixelDarkHalo, sizeof(outlinePixelDarkHalo)},
+            {outlinePixelWide, sizeof(outlinePixelWide)},
+            {outlinePixelDarkWide, sizeof(outlinePixelDarkWide)},
+            {outlinePixelHaloWide, sizeof(outlinePixelHaloWide)},
+            {outlinePixelDarkHaloWide, sizeof(outlinePixelDarkHaloWide)},
         }};
         GlowMaskPass pass;
         status = pass.initialize(
@@ -354,14 +359,18 @@ void compositeFrameLocked(
             if (destinationState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
                 transitionSceneTarget(list, destination, destinationState, D3D12_RESOURCE_STATE_RENDER_TARGET);
             }
+            const auto localStyle = client::currentClientStyle();
+            const auto effective  = core::applyClientStyleOverrides(gLiveSettings, localStyle);
             outline.mask.composite(
                 list,
                 target,
                 palette,
                 outline.reverseDepth,
-                gLiveSettings.darkEdge,
-                gLiveSettings.halo,
-                outline.widthProjection.value_or(std::array{1.0f, 0.0f})
+                effective.darkEdge,
+                effective.halo,
+                outline.widthProjection.value_or(std::array{1.0f, 0.0f}),
+                localStyle.widthScale,
+                localStyle.haloIntensity
             );
             if (destinationState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
                 transitionSceneTarget(list, destination, D3D12_RESOURCE_STATE_RENDER_TARGET, destinationState);

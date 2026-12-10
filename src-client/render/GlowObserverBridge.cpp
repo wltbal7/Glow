@@ -1,3 +1,4 @@
+#include "ClientStyleStore.h"
 #include "host/WorldMarks.h"
 #include "host/WorldSync.h"
 #include "ll/api/event/EventBus.h"
@@ -77,6 +78,7 @@ void collectMarks(ll::event::ServerLevelTickEvent& event) {
 }
 
 void applyMarks(ll::event::ClientLevelTickEvent& event) {
+    client::ensureClientStyleCommandRegistered();
     const auto  client = ll::service::getClientInstance();
     auto const* player = client ? client->getLocalPlayer() : nullptr;
     if (player) {

@@ -1,0 +1,102 @@
+{
+  "items": [
+    {
+      "kind": "image",
+      "src": "outline-overview.png",
+      "width": 960,
+      "height": 540,
+      "title": {
+        "en": "Per-Observer Dual-Color Silhouettes (Dark Edge)",
+        "zh-CN": "每玩家独立双色轮廓（暗边描边）"
+      },
+      "caption": {
+        "en": "Live multi-entity rendering with distinct per-target outline colors and crisp darkEdge separation against bright surfaces.",
+        "zh-CN": "不同目标显示各自指定颜色，默认开启暗边轮廓增强明暗表面下的边界辨识度。"
+      }
+    },
+    {
+      "kind": "image",
+      "src": "outline-halo.png",
+      "width": 960,
+      "height": 540,
+      "title": {
+        "en": "Dark Edge + Outer Halo Bloom Style",
+        "zh-CN": "暗边 + 外发光光晕风格"
+      },
+      "caption": {
+        "en": "Multi-layer composited outline combining darkEdge contrast and configurable outer halo bloom via server config or client /glowstyle.",
+        "zh-CN": "支持服务端全局风格与客户端 /glowstyle 本地调节宽幅倍率及外发光强度。"
+      }
+    },
+    {
+      "kind": "image",
+      "src": "outline-through-wall.png",
+      "width": 960,
+      "height": 540,
+      "title": {
+        "en": "Through-Wall Entity Visibility",
+        "zh-CN": "穿墙透视轮廓识别"
+      },
+      "caption": {
+        "en": "Depth-independent offscreen D3D12 coverage pass keeps marked entities clearly outlined through opaque walls and terrain.",
+        "zh-CN": "基于 D3D12 离屏覆盖遮罩渲染，被实体方块或地形遮挡时仍可稳定显示精确轮廓。"
+      }
+    },
+    {
+      "kind": "image",
+      "src": "outline-32-targets.png",
+      "width": 960,
+      "height": 540,
+      "title": {
+        "en": "32 Simultaneous Targets Bounded-Cost Pass",
+        "zh-CN": "32 目标同屏高性能多色渲染"
+      },
+      "caption": {
+        "en": "Indexed 8x8 tile-queued D3D12 composite pass renders up to 32 simultaneous entity outlines smoothly with multi-color occlusion priority.",
+        "zh-CN": "基于 8x8 分块计算调度与深度归属裁决，同时渲染 32 个高亮目标依然流畅稳定。"
+      }
+    },
+    {
+      "kind": "image",
+      "src": "outline-warden.png",
+      "width": 960,
+      "height": 540,
+      "title": {
+        "en": "Complex Animated Mesh (Warden)",
+        "zh-CN": "复杂动画骨骼模型（监守者）"
+      },
+      "caption": {
+        "en": "Captures custom geometry parts including Warden horns cleanly in the RenderDragon mesh pass without Z-fighting artifacts.",
+        "zh-CN": "完整捕获监守者双角等复杂动画网格部件，无撕裂或深度闪烁。"
+      }
+    },
+    {
+      "kind": "image",
+      "src": "outline-particles.png",
+      "width": 960,
+      "height": 540,
+      "title": {
+        "en": "AreaEffectCloud Native Particle Outlines",
+        "zh-CN": "滞留药水云原生粒子网格轮廓"
+      },
+      "caption": {
+        "en": "Outlines native AreaEffectCloud particle quads accurately from synced particle uploads even when partially occluded.",
+        "zh-CN": "同步匹配原生粒子网格位置，对药水效果云粒子片元精确描边。"
+      }
+    },
+    {
+      "kind": "image",
+      "src": "outline-ominous-spawner.png",
+      "width": 960,
+      "height": 540,
+      "title": {
+        "en": "OminousItemSpawner Display Attribution",
+        "zh-CN": "不祥物品生成器展示实体归属"
+      },
+      "caption": {
+        "en": "Attributes transient client display items back to OminousItemSpawner actors so spawner drops can be highlighted reliably.",
+        "zh-CN": "将客户端生成的展示物品精确归属至对应 OminousItemSpawner 实体并同步高亮。"
+      }
+    }
+  ]
+}

@@ -1,6 +1,26 @@
-# Glow 26.60
+English | [简体中文](README.zh-Hans.md)
 
-Per-observer entity outline mod for Minecraft Bedrock (`1.26.60.05` Windows Client / `1.26.60.06` BDS Server) targeting **LeviLamina `26.60.8`**.
+<p align="center">
+  <img src="docs/logo.svg" width="96" height="96" alt="Glow Logo">
+</p>
+
+# Glow
+
+Per-observer entity outline mod for **Minecraft Bedrock `1.26.60`** (`1.26.60.05` Windows Client / `1.26.60.06` BDS Server) on **LeviLamina `>=26.60.8 <26.61.0`**.
+
+---
+
+## Showcase
+
+| Multi-Color Dark Edge | Dark Edge + Outer Halo | Through-Wall Silhouettes |
+| :---: | :---: | :---: |
+| ![Per-Observer Dual-Color Silhouettes](docs/showcase/outline-overview.png) | ![Dark Edge + Outer Halo](docs/showcase/outline-halo.png) | ![Through-Wall Silhouettes](docs/showcase/outline-through-wall.png) |
+
+| 32 Targets Simultaneous | Complex Animated Mesh (Warden) | AreaEffectCloud & Spawner Drops |
+| :---: | :---: | :---: |
+| ![32 Simultaneous Targets](docs/showcase/outline-32-targets.png) | ![Warden Horn Silhouette](docs/showcase/outline-warden.png) | ![Native Particle Outlines](docs/showcase/outline-particles.png) |
+
+---
 
 ## Installation
 
@@ -9,58 +29,109 @@ Per-observer entity outline mod for Minecraft Bedrock (`1.26.60.05` Windows Clie
   lip install github.com/wltbal7/Glow
   ```
 - **Windows Client (`LeviLauncher`)**: Install `github.com/wltbal7/Glow` directly from LeviLauncher (requires LeviLamina `>=26.60.8 <26.61.0`).
-- **Manual Release ZIP**: Download the matching archive from Releases (`Glow-26.60-client-win-x64.zip` for client, `Glow-26.60-server-win-x64.zip` for server) and extract its `Glow/` folder into `mods/`.
+- **Manual Release ZIP**: Download the matching archive from [GitHub Releases](https://github.com/wltbal7/Glow/releases) (`Glow-26.60-server-win-x64.zip` for server, `Glow-26.60-client-win-x64.zip` for client) and extract its `Glow/` folder into `mods/`.
 
-## Pinned Baseline
+---
 
-- **LeviLamina SDK**: `26.60.8` (official template baseline commit `b7545256a554a3a223c1c860dbc1f98c9f898913`)
-- **Minecraft Bedrock Client**: Windows `1.26.60.05`
-- **Minecraft Bedrock Dedicated Server**: Windows `1.26.60.06`
-- **Language / Toolchain**: C++20 via `clang-cl`, `xmake`, DirectX Shader Compiler (`dxc.exe`, SM 6.0)
-- **Mod Name / Command Root / Save Dir**: `Glow` / `/glow` / `<world>/glow/state.sqlite3`
+## Key Features
+
+- **Per-Observer Visibility Isolation**: Player A sees their own marked outlines and colors without affecting Player B or uninvolved observers.
+- **Entity Tag Auto-Glow Rules (`/glow rule`)**: Automatically outline entities matching any scoreboard/entity tag, with viewer-specific or global rules stored in SQLite (`schema v3`).
+- **RenderDragon D3D12 `1×` Mask + 8×8 Tile Pipeline**: Offscreen non-MSAA coverage capture avoids world-block/UI pollution, supports up to `254` concurrent targets (`32` default), preserves depth ordering between overlapping outlines, renders cleanly behind opaque blocks, and captures `Warden`, `AreaEffectCloud` particle quads, `Lightning`, and `OminousItemSpawner` display items.
+- **Client Local Style Customization (`/glowstyle`)**: Override `darkEdge` / `halo`, scale outline width (`0.5..2.0`, using dedicated wide composite shader permutations), and tune `haloIntensity` (`0.0..2.0`) locally with atomic persistence to `mods/Glow/config/client_style.json`.
+- **SQLite Persistence & Ordered Delta Sync**: Stores marks, tag rules, and settings under `<world>/glow/state.sqlite3`, syncing cleanly across hot rejoins, chunk unloads, and world reloads.
+- **Versioned Native C API (`glowGetApiV1`)**: Exposes a stable C ABI in [`include/glow/api_v1.h`](include/glow/api_v1.h) for companion LeviLamina mods.
+
+---
+
+## Commands
+
+### Server / Host Commands (`/glow`, requires `GameDirectors` / OP)
+
+- **Explicit entity marks**:
+  - `/glow set <targets> <color> players <observers>`
+  - `/glow clear <targets> players <observers>`
+- **Entity Tag auto-glow rules** (explicit marks override viewer rules; viewer rules override global rules; multiple matching tags resolve in lexicographical tag order):
+  - `/glow rule set <tag> <color> [players <observers>]`
+  - `/glow rule clear <tag> [players <observers>]`
+  - `/glow rule list`
+- **World rendering settings**:
+  - `/glow config darkEdge on|off` *(default: `on`)*
+  - `/glow config halo on|off` *(default: `off`)*
+  - `/glow config maxTargets <count>` *(`1..254`, default: `32`)*
+
+Supported `<color>` formats:
+- 6-digit hex strings: quoted `"#RRGGBB"`, `0xRRGGBB` / `0XRRGGBB`, or bare `RRGGBB`
+- 30 case-insensitive named colors: `aqua`, `black`, `blue`, `brown`, `cyan`, `dark_aqua`, `dark_blue`, `dark_gray`, `dark_green`, `dark_grey`, `dark_purple`, `dark_red`, `gold`, `gray`, `green`, `grey`, `light_purple`, `lime`, `magenta`, `maroon`, `navy`, `olive`, `orange`, `pink`, `purple`, `red`, `silver`, `teal`, `white`, `yellow`
+
+### Client Local Commands (`/glowstyle`, permission `Any`)
+
+Persists to `mods/Glow/config/client_style.json`:
+
+- `/glowstyle` or `/glowstyle show` — display active local style settings
+- `/glowstyle width <0.5..2.0>` — scale outline stroke thickness *(default: `1.0`)*
+- `/glowstyle haloIntensity <0.0..2.0>` — adjust outer halo glow multiplier *(default: `1.0`)*
+- `/glowstyle darkEdge <auto|on|off>` — follow world setting (`auto`) or force `on`/`off` locally
+- `/glowstyle halo <auto|on|off>` — follow world setting (`auto`) or force `on`/`off` locally
+- `/glowstyle reload` — reload `client_style.json` from disk
+- `/glowstyle reset` — reset local style overrides back to defaults
+
+---
+
+## Public C API Quickstart (`glow/api_v1.h`)
+
+`Glow.dll` exports `GlowApiV1 const* glowGetApiV1(void)`. See the complete guide in [`docs/c-api.md`](docs/c-api.md).
+
+```c
+#include "glow/api_v1.h"
+#include <Windows.h>
+
+GlowApiV1 const* api = NULL;
+if (HMODULE dll = GetModuleHandleW(L"Glow.dll")) {
+    auto* getApi = (GlowApiV1 const* (*)(void))GetProcAddress(dll, "glowGetApiV1");
+    GlowApiV1 const* candidate = getApi ? getApi() : NULL;
+    if (candidate && candidate->version == 1 && candidate->size >= sizeof(GlowApiV1)) {
+        api = candidate;
+    }
+}
+
+GlowContextV1 ctx = {0};
+if (api && api->get_context(&ctx) == GLOW_OK && (ctx.capabilities & GLOW_CAP_LOCAL_WRITE)) {
+    GlowPlayerKeyV1 viewer = {viewerUuidA, viewerUuidB};
+    GlowTargetKeyV1 target = {GLOW_TARGET_ACTOR, 0, (uint64_t)actorUniqueRawId, 0};
+    GlowRgbV1       gold   = {255, 170, 0};
+    api->set_mark(viewer, target, gold);
+}
+```
+
+- On authoritative hosts (`GLOW_ROLE_AUTHORITY`), call `set_mark`, `clear_mark`, and `get_mark` synchronously on the game thread.
+- On remote clients (`GLOW_ROLE_REMOTE`), inspect `ctx.sync == GLOW_SYNC_READY` and mutate asynchronously with `request_set_mark` / `request_clear_mark` + `poll_result`.
+
+---
 
 ## Architecture & Repository Layout
 
 ```text
-include/glow/api_v1.h            Public versioned C API (glowGetApiV1 / GlowApiV1)
-src/core/                        Pure C++ domain logic (color parser, nearest-N selection, ordered sync codec)
-src/host/                        Authoritative SQLite store, crash-safe RemovalJournal/ColdRemovalJournal, commands, packet sync
-src/mod/                         Mod lifecycle entry (Glow), native C API export, LeviLamina memory operators
+include/glow/api_v1.h            Versioned public C API (glowGetApiV1 / GlowApiV1)
+src/core/                        Pure C++20 domain logic (colors, nearest-N selection, sync codec, client style schema)
+src/host/                        Authoritative SQLite v3 store (marks + tag_rules), RemovalJournal, commands, packet sync
+src/mod/                         LeviLamina mod entry, native C API export, memory operators
 src-server/                      Server-only runtime module
-src-client/                      Client runtime + RenderDragon D3D12 hook, command-list capture & 1x 3-pass outline pipeline
-src-client/render/shaders/       6 HLSL shaders -> compiled to 9 DXIL permutations in GlowShaderBytes.inc
-tools/compile_shaders.ps1        Reproducible DXC SM 6.0 shader compiler script
+src-client/                      Client runtime, /glowstyle store, RenderDragon D3D12 hook & 1x outline pipeline
+src-client/render/shaders/       6 HLSL files compiled into 13 SM 6.0 DXIL shaders in GlowShaderBytes.inc
+tools/compile_shaders.ps1        Windows SDK dxc.exe shader compiler
 tools/package.ps1                Deterministic client/server ZIP packager
-tests/                           Standalone unit tests (core/SQLite/sync), D3D12 GPU benchmark, & live api_probe mod
+docs/                            Logo SVG, LeviMC showcase manifest + screenshots, C API documentation
+tests/                           Offline unit tests, WARP/GPU D3D12 verification, live BeDD integration probe
 ```
 
-## Commands
+---
 
-Requires GameDirectors / OP permission:
-
-- `/glow set <targets> <color> players <observers>`
-- `/glow clear <targets> players <observers>`
-- `/glow config darkEdge on|off` (default: `on`)
-- `/glow config halo on|off` (default: `off`)
-- `/glow config maxTargets <count>` (`1..254`, default: `32`)
-
-Supported `<color>` inputs:
-- 6-digit hex strings: quoted `"#RRGGBB"`, `0xRRGGBB` / `0XRRGGBB`, or bare `RRGGBB`
-- Case-insensitive named colors: `aqua`, `black`, `blue`, `brown`, `cyan`, `dark_aqua`, `dark_blue`, `dark_gray`, `dark_green`, `dark_grey`, `dark_purple`, `dark_red`, `gold`, `gray`, `green`, `grey`, `light_purple`, `lime`, `magenta`, `maroon`, `navy`, `olive`, `orange`, `pink`, `purple`, `red`, `silver`, `teal`, `white`, `yellow`
-
-## Public C API (`glow/api_v1.h`)
-
-`Glow.dll` exports `GlowApiV1 const* glowGetApiV1(void)`:
-
-- **Local authority (`GLOW_ROLE_AUTHORITY`)**: synchronous `set_mark`, `clear_mark`, `get_mark`, `get_context`
-- **Synced remote client (`GLOW_ROLE_REMOTE`)**: replica reads via `get_mark` and async mutations via `request_set_mark` / `request_clear_mark` + `poll_result`
-- Always inspect `api->version` (`1`) and `api->size` before reading struct fields.
-
-## Reproducible Build, Packaging & Tests
+## Reproducible Build & Verification
 
 ### 1. Compile Shaders
 
-Requires Windows SDK 10.0.22621.0 `dxc.exe`:
+Requires Windows 10 SDK `dxc.exe`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\compile_shaders.ps1
@@ -69,29 +140,42 @@ powershell -ExecutionPolicy Bypass -File tools\compile_shaders.ps1
 ### 2. Build & Package (Server / Client)
 
 ```powershell
-# Server target
+# Server build
 xmake f -y -p windows -a x64 -m release --toolchain=clang-cl --target_type=server
 xmake -y
 powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Platform server -BuildRoot . -OutputPath dist\Glow-26.60-server-win-x64.zip
 
-# Client target
+# Client build
 xmake f -y -p windows -a x64 -m release --toolchain=clang-cl --target_type=client
 xmake -y
 powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Platform client -BuildRoot . -OutputPath dist\Glow-26.60-client-win-x64.zip
 ```
 
-### 3. Standalone Verification Harnesses
+### 3. Standalone Offline Tests
 
-Compile and run with `vcvars64.bat` + `clang-cl`:
+From an x64 Native Tools (`vcvars64.bat`) prompt with `clang-cl` (`LLVM 22`):
 
-- **Core, SQLite storage, journal recovery & sync codec**: `tests/test_core_storage_sync.cpp` (`/link winsqlite3.lib`)
-- **D3D12 1× non-MSAA outline pipeline correctness (WARP + Hardware GPU) & 2560×1440 GPU timestamps**: `tests/test_d3d12_mask.cpp` (`/link d3d12.lib dxgi.lib`)
+```powershell
+clang-cl /nologo /std:c++20 /O2 /W4 /WX /wd4100 /EHsc /Iinclude /Isrc tests\test_core_storage_sync.cpp src\core\ColorParser.cpp src\host\MarkStorage.cpp /Fe:tests\build\test_core_storage_sync.exe /link winsqlite3.lib
+.\tests\build\test_core_storage_sync.exe
 
-## Verification Ledger (完成口径)
+clang-cl /nologo /std:c++20 /O2 /W4 /WX /wd4100 /EHsc /Iinclude /Isrc /Isrc-client tests\test_d3d12_mask.cpp src-client\render\GlowMaskPass.cpp /Fe:tests\build\test_d3d12_mask.exe /link d3d12.lib dxgi.lib d3dcompiler.lib
+.\tests\build\test_d3d12_mask.exe
+```
 
-| 维度 | 状态 | 实测证据与说明 |
+---
+
+## Verification Ledger
+
+| Area | Status | Recorded Evidence |
 | --- | --- | --- |
-| **源码可构建与离线单测** | 已验证 | 在隔离构建环境使用 `clang-cl` (`C++20`, `LeviLamina 26.60.8`) 基于同一份源码完成 `--target_type=server` 与 `--target_type=client` Release 构建并打包为 `dist/Glow-26.60-server-win-x64.zip`（`140,539` bytes）与 `dist/Glow-26.60-client-win-x64.zip`（`369,699` bytes），校验和记录于 `dist/SHA256SUMS.txt`；两个 `Glow.dll` 均通过 `dumpbin /exports` 验证导出 `glowGetApiV1`（且已通过 `/PDBALTPATH:Glow.pdb` 抹除构建目录盘符路径）；9 个 DXIL 着色器零警告编译；`tests/test_core_storage_sync.cpp` 全部通过（含 `"#RRGGBB"` / `0xRRGGBB` / `RRGGBB`、SQLite、Journal 与有序同步状态机）。 |
-| **对应端与公共 C API** | 已验证（加载、联机、热重连与 `glowGetApiV1`） | **BDS `1.26.60.06` ↔ Client `1.26.60.05`（`Glow v1.0.0` + `GlowApiProbe v1.0.0`）**：实测初始入服（`Glow observer synchronization started` / `Glow received initial observer snapshot`）、同进程退服热重连恢复（`Client snapshot log count=2`，已修复 `WorldSync::tickServer` 在 LeviLamina `ClientPacketPeers` 主动离服保留状态下的重连丢包）及 BDS 正常 `stop` 退出（`ExitCode 0`）。<br>**公共 C API 实测（`tests/api_probe/`）**：服务端 `GLOW_ROLE_AUTHORITY` 同步读取/写入通过（`LOCAL_PASS`）；客户端 `GLOW_ROLE_REMOTE` 在 OP 状态下验证跨观察者隔离（`wrongViewerDenied: true`）、远程改色/清除通过（`REMOTE_OP_PASS`），在 `deop` 后稳定返回 `GLOW_DENIED (7)`（`REMOTE_DEOP_PASS`）。 |
-| **游戏内视觉与特殊实体** | 已验证（单机、联机与 4 类特殊实体） | - **单机基础与材质包（`1280×720`，`01`–`18`）**：多色/镂空/选择性清除、`darkEdge`/`halo` 4 模式、隔墙透视且墙面逐比特无损（`maxDelta=0`）、盔甲与手持物品去重、隐身/史莱姆半透明外壳、第一人称自剔除与第三人称披风、32 目标上限截断、SQLite 持久化恢复，以及 `GlowPoseCheck` 自定义骨骼几何贴合（详见 `tests/runtime-artifacts/report.md`）。<br>- **BDS 联机与十六进制颜色（`mp_01`–`mp_08`）**：实测观察者隔离、无引号 `ff33cc`、前缀 `0x00ff88` + `halo on`、隔墙高亮、热重连恢复与远距区块卸载重载（`(500, 100, 500)` 往返）。<br>- **特殊渲染实体（`sp_01`–`sp_13`）**：实机验证 `Warden`（含双角开放与隔墙）、`AreaEffectCloud`（原生粒子片捕捉 `matched particle upload to the original mesh positions` 开放与隔墙）、`Lightning` 及 `OminousItemSpawner`（`attributed ominous display actor ... to spawner ...` 精确描边与清除）。<br>（单机可复现边界：同机 BeDD 双客户端同时入服探测中，第 2 个本地客户端因 `BeDD` 未能挂钩 `ClientInstance::update` 且共享本地 XUID 会话而未连入，跨观察者隔离改由 `GlowApiProbe` 服务端跨观察者标记实测覆盖。） |
-| **性能已实测（离线 + 实机）** | 已实测（`2560×1440` Fancy + 离线 GPU） | **实机 `2560×1440` Fancy（Client `1.26.60.05`，32 骷髅，8× 场景 MSAA / `1×` 轮廓遮罩，`PresentMon-2.3.1-x64.exe` 两轮对称 15s 采样，`tests/runtime-artifacts/perf-1440p-live.json`）**：<br>- `off`（基线，`n=4`）：mean **`311.67 FPS`**（`3.213 ms`, P95 `4.265 ms`, `GPUBusy 1.827 ms`）<br>- `line`（`n=2`）：mean **`250.95 FPS`**（`4.042 ms`, `+0.830 ms`, P95 `5.537 ms`, `GPUBusy 2.969 ms`）<br>- `darkEdge`（默认，`n=2`）：mean **`243.57 FPS`**（`4.136 ms`, `+0.923 ms`, P95 `5.707 ms`, `GPUBusy 3.013 ms`）<br>- `halo`（`n=2`）：mean **`230.79 FPS`**（`4.431 ms`, `+1.218 ms`, P95 `5.953 ms`, `GPUBusy 3.068 ms`）<br>- `darkEdge + halo`（`n=2`）：mean **`245.22 FPS`**（`4.082 ms`, `+0.869 ms`, P95 `5.517 ms`, `GPUBusy 3.063 ms`）<br>**离线 `2560×1440` GPU Timestamp 实测（NVIDIA RTX 4060 Laptop GPU，`tests/test_d3d12_mask.cpp`）**：`1 target (darkEdge)` **`0.058 ms`**，`32 targets (line)` **`0.081 ms`**，`32 targets (darkEdge)` **`0.097 ms`**，`32 targets (halo)` **`0.114 ms`**，`32 targets (darkEdge + halo)` **`0.114 ms`**。 |
+| **v1.1.0 Dual Builds & Offline Tests** | Passed | Compiled server & client Release targets (`xmake` + `clang-cl` C++20, `LeviLamina 26.60.8` SDK) into `Glow-26.60-server-win-x64.zip` (`158,678` B) and `Glow-26.60-client-win-x64.zip` (`494,634` B); verified `glowGetApiV1` export, `/PDBALTPATH:Glow.pdb`, zero embedded local drive paths; compiled 13 DXIL shaders zero `-WX` warnings; passed `test_core_storage_sync.cpp` (colors, SQLite v2->v3 migration, `tag_rules`, `ClientStyleConfig` JSON, journal recovery, sync codec) and `test_d3d12_mask.cpp` on **WARP** and **Hardware GPU** (including `widthScale` `0.5`/`2.0` wide & `haloIntensity` `0.0`/`1.0`/`2.0`). |
+| **Dedicated Server, Hot Rejoin & Public C API** | Passed (`v1.0.0`, BDS `1.26.60.06` <-> Client `1.26.60.05`) | Verified initial observer snapshot sync (`Glow observer synchronization started` / `Glow received initial observer snapshot`), hot-rejoin recovery after disconnect (`Client snapshot log count=2`), clean BDS `stop` (`ExitCode 0`), and `tests/api_probe/` (`GLOW_ROLE_AUTHORITY` synchronous read/write `LOCAL_PASS`; `GLOW_ROLE_REMOTE` observer isolation `wrongViewerDenied: true`, `REMOTE_OP_PASS`, and `GLOW_DENIED (7)` after `deop` `REMOTE_DEOP_PASS`). |
+| **Live Rendering & Special Entities** | Passed (`v1.0.0`, `1280×720`) | Verified singleplayer (`01`–`18`: multi-color, occlusion, selective clear, 4 style permutations, bit-exact through-wall preservation `maxDelta=0`, armor/handheld dedup, slime/invisibility, first-person exclusion, third-person cape, 32-target cap, SQLite reload, `GlowPoseCheck`), multiplayer hex colors & long-distance chunk reload (`mp_01`–`mp_08`), and `Warden`, `AreaEffectCloud`, `Lightning`, and `OminousItemSpawner` (`sp_01`–`sp_13`; showcase stills in `docs/showcase/`). |
+| **Performance (`2560×1440` Fancy & GPU Timestamps)** | Measured (`v1.0.0` Live + `v1.1.0` Offline GPU) | **Live `2560×1440` Fancy (`v1.0.0`, 32 skeletons, 8× scene MSAA / `1×` outline mask, `PresentMon` `15s` runs)**: `off` (`n=4`) **`311.67 FPS`** (`3.213 ms`, P95 `4.265 ms`, `GPUBusy 1.827 ms`); `line` (`n=2`) **`250.95 FPS`** (`+0.830 ms`); `darkEdge` (`n=2`) **`243.57 FPS`** (`+0.923 ms`); `halo` (`n=2`) **`230.79 FPS`** (`+1.218 ms`); `darkEdge + halo` (`n=2`) **`245.22 FPS`** (`+0.869 ms`).<br>**Offline `2560×1440` GPU Timestamps (`v1.1.0`, NVIDIA GeForce RTX 4060 Laptop GPU, `test_d3d12_mask.cpp`)**: `1 target (darkEdge)` median **`0.059 ms`** (`0.0594 ms`), `32 targets (line)` **`0.082 ms`**, `32 targets (darkEdge)` **`0.083 ms`**, `32 targets (halo)` **`0.097 ms`**, `32 targets (darkEdge + halo)` **`0.097 ms`**. |
+
+---
+
+## License
+
+Licensed under the **GNU Lesser General Public License v3.0 (`LGPL-3.0-only`)**. See [`LICENSE`](LICENSE) and [`COPYING`](COPYING) for full license terms.

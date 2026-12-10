@@ -36,6 +36,14 @@ public:
     [[nodiscard]] std::filesystem::path const& folder() const noexcept { return mFolder; }
     [[nodiscard]] core::OutlineSettings const& settings() const noexcept { return mSettings; }
     [[nodiscard]] uint64_t              revision() const noexcept { return mRevision; }
+    [[nodiscard]] bool                  hasTagRules() const noexcept { return !mTagRulesByViewer.empty(); }
+
+    struct TagRuleSnapshot {
+        std::map<std::string, GlowRgbV1> viewerRules;
+        std::map<std::string, GlowRgbV1> globalRules;
+
+        [[nodiscard]] bool empty() const noexcept { return viewerRules.empty() && globalRules.empty(); }
+    };
 
     uint32_t mutateMarks(
         std::span<core::MarkKey const> rows,
@@ -44,7 +52,22 @@ public:
     );
     uint32_t readMark(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, GlowRgbV1* output) const;
 
-    std::optional<std::vector<core::StoredMark>> loadViewerMarks(GlowPlayerKeyV1 viewer) const;
+    uint32_t mutateTagRules(
+        std::span<core::TagRuleKey const> rows,
+        std::optional<GlowRgbV1>          color,
+        size_t*                           changed = nullptr
+    );
+    std::optional<std::vector<core::StoredMark>>    loadViewerMarks(GlowPlayerKeyV1 viewer) const;
+    std::optional<std::vector<core::StoredTagRule>> loadAllTagRules() const;
+    TagRuleSnapshot                                 snapshotTagRules(GlowPlayerKeyV1 viewer) const;
+    std::optional<GlowRgbV1>                        matchTagRule(
+        GlowPlayerKeyV1             viewer,
+        std::span<std::string const> actorTags
+    ) const;
+    static std::optional<GlowRgbV1> matchTagRuleSnapshot(
+        TagRuleSnapshot const&       snapshot,
+        std::span<std::string const> actorTags
+    );
     bool updateSettings(core::OutlineSettings updated);
 
     /// Erases marks for a permanently removed non-player actor, falling back to journals if locked/cold.
@@ -71,8 +94,10 @@ private:
     std::chrono::steady_clock::time_point mNextAttempt{};
     uint64_t                              mRevision{1};
 
-    using ViewerMap = std::map<core::TargetIdentity, GlowRgbV1>;
-    std::map<core::ViewerIdentity, ViewerMap> mMarksByViewer;
+    using ViewerMap  = std::map<core::TargetIdentity, GlowRgbV1>;
+    using TagRuleMap = std::map<std::string, GlowRgbV1>;
+    std::map<core::ViewerIdentity, ViewerMap>  mMarksByViewer;
+    std::map<core::ViewerIdentity, TagRuleMap> mTagRulesByViewer;
 };
 
 } // namespace glow::host

@@ -1,0 +1,126 @@
+name: Build and Verify
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit-tests:
+    name: Shaders & Offline Tests
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup LLVM 22
+        uses: ZhongRuoyu/setup-llvm@v0
+        with:
+          llvm-version: 22
+
+      - name: Setup MSVC x64 Environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Compile HLSL Shaders (-WX)
+        run: |
+          & tools/compile_shaders.ps1
+
+      - name: Build and Run Offline Tests
+        run: |
+          New-Item -ItemType Directory -Path tests/build -Force | Out-Null
+          clang-cl /nologo /std:c++20 /O2 /W4 /WX /wd4100 /EHsc `
+            /Iinclude /Isrc `
+            tests/test_core_storage_sync.cpp src/core/ColorParser.cpp src/host/MarkStorage.cpp `
+            /Fe:tests/build/test_core_storage_sync.exe /link winsqlite3.lib
+          if ($LASTEXITCODE -ne 0) { throw "Failed compiling test_core_storage_sync.cpp" }
+          & tests/build/test_core_storage_sync.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_core_storage_sync.exe failed" }
+
+          clang-cl /nologo /std:c++20 /O2 /W4 /WX /wd4100 /EHsc `
+            /Iinclude /Isrc /Isrc-client `
+            tests/test_d3d12_mask.cpp src-client/render/GlowMaskPass.cpp `
+            /Fe:tests/build/test_d3d12_mask.exe /link d3d12.lib dxgi.lib d3dcompiler.lib
+          if ($LASTEXITCODE -ne 0) { throw "Failed compiling test_d3d12_mask.cpp" }
+          & tests/build/test_d3d12_mask.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_d3d12_mask.exe failed" }
+
+  build:
+    name: Build (${{ matrix.target_type }})
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+      matrix:
+        target_type:
+          - server
+          - client
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/AppData/Local/.xmake
+          key: xmake-${{ matrix.target_type }}-${{ hashFiles('xmake.lua') }}
+          restore-keys: |
+            xmake-${{ matrix.target_type }}-
+
+      - name: Setup LLVM 22
+        uses: ZhongRuoyu/setup-llvm@v0
+        with:
+          llvm-version: 22
+
+      - name: Setup MSVC x64 Environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Update xmake repositories
+        run: xmake repo -u
+
+      - name: Configure and Build (${{ matrix.target_type }})
+        run: |
+          xmake f -p windows -a x64 -m release --toolchain=clang-cl --target_type=${{ matrix.target_type }} -y
+          if ($LASTEXITCODE -ne 0) { throw "xmake f failed" }
+          xmake -y
+          if ($LASTEXITCODE -ne 0) { throw "xmake build failed" }
+
+      - name: Package and Verify Binary Hygiene
+        run: |
+          $zipPath = "dist/Glow-26.60-${{ matrix.target_type }}-win-x64.zip"
+          & tools/package.ps1 -Platform ${{ matrix.target_type }} -BuildRoot . -OutputPath $zipPath
+
+          $dll = 'bin/Glow/Glow.dll'
+          $exports = (& dumpbin /nologo /exports $dll) -join "`n"
+          if ($exports -notmatch '\bglowGetApiV1\b') {
+            throw "Missing glowGetApiV1 export in $dll"
+          }
+
+          $bytes = [System.IO.File]::ReadAllBytes($dll)
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
+          if ($ascii -notmatch 'Glow\.pdb') {
+            throw "Expected sanitized Glow.pdb CodeView reference missing in $dll"
+          }
+          $pathRegex = '[A-Za-z]:\\(?:[A-Za-z0-9_.\- ]{2,}\\)+[A-Za-z0-9_.\- ]*'
+          $asciiHits = @([regex]::Matches($ascii, $pathRegex) | ForEach-Object { $_.Value })
+          $utf16Hits = @([regex]::Matches($utf16, $pathRegex) | ForEach-Object { $_.Value })
+          Write-Output "Binary check OK: REAL_ASCII_PATHS=$($asciiHits.Count) REAL_UTF16_PATHS=$($utf16Hits.Count)"
+          if ($asciiHits.Count -gt 0 -or $utf16Hits.Count -gt 0) {
+            throw "Embedded local path detected in ${dll}: $($asciiHits + $utf16Hits -join ', ')"
+          }
+
+          New-Item -ItemType Directory -Path "release-out/${{ matrix.target_type }}/Glow" -Force | Out-Null
+          Copy-Item -LiteralPath $zipPath -Destination "release-out/"
+          Copy-Item -LiteralPath $dll -Destination "release-out/${{ matrix.target_type }}/Glow/Glow.dll"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Glow-${{ matrix.target_type }}-win-x64
+          path: release-out/

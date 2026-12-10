@@ -36,7 +36,7 @@ public:
         D3D12_SHADER_BYTECODE                      tilesPixel,
         D3D12_SHADER_BYTECODE                      queueTilesCompute,
         D3D12_SHADER_BYTECODE                      outlineTileVertex,
-        std::array<D3D12_SHADER_BYTECODE, 4> const& outlinePixels,
+        std::array<D3D12_SHADER_BYTECODE, 8> const& outlinePixels,
         DXGI_FORMAT                                coverageFormat = DXGI_FORMAT_UNKNOWN
     );
 
@@ -74,7 +74,9 @@ public:
         bool                        reverseDepth,
         bool                        darkEdge,
         bool                        halo,
-        std::array<float, 2>        widthProjection
+        std::array<float, 2>        widthProjection,
+        float                       widthScale    = 1.0f,
+        float                       haloIntensity = 1.0f
     ) const;
 
 private:
@@ -94,7 +96,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12RootSignature>           mOutlineRoot;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>           mTilePipeline;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>           mQueueTilesPipeline;
-    std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, 4> mOutlinePipelines;
+    std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, 8> mOutlinePipelines;
     Microsoft::WRL::ComPtr<ID3D12CommandSignature>        mDrawTiles;
     D3D12_CPU_DESCRIPTOR_HANDLE                           mTileTarget{};
     D3D12_GPU_DESCRIPTOR_HANDLE                           mCompositeView{};
