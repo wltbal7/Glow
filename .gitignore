@@ -555,5 +555,6 @@ fabric.properties
 /build-*/
 /dist/
 /tests/build/
+/tests/runtime-artifacts/
 *.exe
 
