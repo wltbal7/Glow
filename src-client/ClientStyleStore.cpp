@@ -8,6 +8,7 @@
 #include "mc/server/commands/CommandOrigin.h"
 #include "mc/server/commands/CommandOutput.h"
 #include "mc/server/commands/CommandPermissionLevel.h"
+#include "mc/server/commands/CommandRegistry.h"
 #include "mod/Glow.h"
 
 #if __has_include("ll/api/event/command/ClientCommandRegisterEvent.h")
@@ -25,8 +26,6 @@
 #include <mutex>
 #include <string>
 #include <system_error>
-
-class CommandRegistry;
 
 namespace glow::client {
 
@@ -47,7 +46,6 @@ core::ClientStyleConfig gStyle{};
 bool                    gStyleInitialized = false;
 
 std::mutex             gCommandMutex;
-CommandRegistry const* gRegisteredRegistry{};
 ll::event::ListenerPtr gClientCommandListener;
 
 std::filesystem::path resolveConfigPath() {
@@ -176,13 +174,13 @@ void registerGlowStyleCommand() {
             output.success(formatStyleSummary(currentClientStyle(), clientStylePath()));
         });
     command.overload<StyleFloatParams>()
-        .text("haloIntensity")
+        .text("halo_intensity")
         .required("value")
         .execute([](CommandOrigin const&, CommandOutput& output, StyleFloatParams const& params) {
             if (!std::isfinite(params.value) || params.value < core::kMinHaloIntensity
                 || params.value > core::kMaxHaloIntensity) {
                 output.error(fmt::format(
-                    "Glow haloIntensity must be between {:.1f} and {:.1f}.",
+                    "Glow halo_intensity must be between {:.1f} and {:.1f}.",
                     core::kMinHaloIntensity,
                     core::kMaxHaloIntensity
                 ));
@@ -195,12 +193,12 @@ void registerGlowStyleCommand() {
             output.success(formatStyleSummary(currentClientStyle(), clientStylePath()));
         });
     command.overload<StyleModeParams>()
-        .text("darkEdge")
+        .text("dark_edge")
         .required("mode")
         .execute([](CommandOrigin const&, CommandOutput& output, StyleModeParams const& params) {
             const auto parsed = core::parseStyleOverride(params.mode);
             if (!parsed) {
-                output.error("Glow darkEdge override accepts auto, on, or off.");
+                output.error("Glow dark_edge override accepts auto, on, or off.");
                 return;
             }
             if (!setClientStyleDarkEdge(*parsed)) {
@@ -256,9 +254,10 @@ void initClientStyle() {
         std::lock_guard lock(gCommandMutex);
         if (!gClientCommandListener) {
             gClientCommandListener = ll::event::EventBus::getInstance()
-                                         .emplaceListener<ll::event::command::ClientCommandRegisterEvent>([](auto&) {
-                                             ensureClientStyleCommandRegistered();
-                                         });
+                                         .emplaceListener<ll::event::command::ClientCommandRegisterEvent>(
+                                             [](auto&) { ensureClientStyleCommandRegistered(); },
+                                             ll::event::EventPriority::Low
+                                         );
         }
     }
 #endif
@@ -272,18 +271,15 @@ void shutdownClientStyle() {
         gClientCommandListener.reset();
     }
 #endif
-    std::lock_guard lock(gCommandMutex);
-    gRegisteredRegistry = nullptr;
 }
 
 void ensureClientStyleCommandRegistered() {
     auto registry = ll::service::getCommandRegistry(true);
     if (!registry) return;
-    CommandRegistry const* ptr = &(*registry);
-    std::lock_guard        lock(gCommandMutex);
-    if (gRegisteredRegistry == ptr) return;
-    gRegisteredRegistry = ptr;
+    std::lock_guard lock(gCommandMutex);
+    if (registry->findCommand("glowstyle")) return;
     registerGlowStyleCommand();
+    Glow::getInstance().getSelf().getLogger().info("Glow registered client command /glowstyle");
 }
 
 core::ClientStyleConfig currentClientStyle() {

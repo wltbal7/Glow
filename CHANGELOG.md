@@ -11,8 +11,10 @@ All notable changes to Glow are documented in this file.
   - Precedence rules: explicit per-observer target marks override viewer-scoped tag rules, which override global wildcard tag rules; multiple matching tags on an entity resolve deterministically in lexicographical tag order.
 - **Client Persistent Extended Outline Style (`/glowstyle`)**:
   - Added local client configuration persisted atomically to `mods/Glow/config/client_style.json`.
-  - Added `/glowstyle [show | width <0.5..2.0> | haloIntensity <0.0..2.0> | darkEdge <auto|on|off> | halo <auto|on|off> | reload | reset]` available locally on the client without OP permission.
+  - Added `/glowstyle [show | width <0.5..2.0> | halo_intensity <0.0..2.0> | dark_edge <auto|on|off> | halo <auto|on|off> | reload | reset]` available locally on the client without OP permission (with automatic re-registration after multiplayer `loadRemoteCommands`).
   - Added split HLSL composite shader permutations (`outlinePixel*Wide`) supporting scaled outline widths up to `2.0x` (6-pixel radius) and smooth `haloIntensity` scaling (`0.0..2.0`) while keeping default-width shader performance optimal (8 PSOs / 13 compiled DXIL shaders).
+- **Compatibility & Verification**:
+  - Verified live compatibility on `LeviLamina 26.60.14` (`BDS 1.26.60.06` <-> `Client 1.26.60.05`) covering `/glow rule`, `/glowstyle` extended wide+halo rendering, `client_style.json` persistence/reset, and clean server shutdown.
 - **Documentation, Branding & Automation**:
   - Added [`docs/c-api.md`](docs/c-api.md) complete C ABI guide and minimal quickstart for `glowGetApiV1`.
   - Added custom vector SVG icon ([`docs/logo.svg`](docs/logo.svg)) and LeviMC showcase assets ([`docs/showcase/`](docs/showcase/showcase.json)).
