@@ -1,0 +1,37 @@
+format = 4
+id = "github.com/wltbal7/Glow"
+version = "1.0.0"
+
+[info]
+name = "Glow"
+description = "Per-observer entity outline mod for Minecraft Bedrock 1.26.60 (LeviLamina server + client)."
+tags = ["visual", "utility", "api"]
+logo = "https://avatars.githubusercontent.com/u/121443043"
+
+# The default variant has an entry for each side: the server build for servers and the client
+# build for clients, so Glow is installed as "github.com/wltbal7/Glow" on either side.
+
+[[variants.""]]
+side = "server"
+platform = "win-x64"
+
+[variants."".deps]
+"github.com/LiteLDev/LeviLamina" = ">=26.60.8 <26.61.0"
+
+[[variants."".assets]]
+type = "zip"
+urls = ["https://{{id}}/releases/download/v{{version}}/Glow-26.60-server-win-x64.zip"]
+place = [{ src = "Glow/", dest = "mods/Glow/" }]
+
+[[variants.""]]
+side = "client"
+platform = "win-x64"
+
+[variants."".deps]
+# Bare id (not "#client") per lip.toml spec; lower bound >=26.60.8 is above 26.60.6 (last tooth.json release).
+"github.com/LiteLDev/LeviLamina" = ">=26.60.8 <26.61.0"
+
+[[variants."".assets]]
+type = "zip"
+urls = ["https://{{id}}/releases/download/v{{version}}/Glow-26.60-client-win-x64.zip"]
+place = [{ src = "Glow/", dest = "mods/Glow/" }]

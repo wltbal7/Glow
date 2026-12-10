@@ -2,6 +2,15 @@
 
 Per-observer entity outline mod for Minecraft Bedrock (`1.26.60.05` Windows Client / `1.26.60.06` BDS Server) targeting **LeviLamina `26.60.8`**.
 
+## Installation
+
+- **BDS Server (`lip`)**:
+  ```powershell
+  lip install github.com/wltbal7/Glow
+  ```
+- **Windows Client (`LeviLauncher`)**: Install `github.com/wltbal7/Glow` directly from LeviLauncher (requires LeviLamina `>=26.60.8 <26.61.0`).
+- **Manual Release ZIP**: Download the matching archive from Releases (`Glow-26.60-client-win-x64.zip` for client, `Glow-26.60-server-win-x64.zip` for server) and extract its `Glow/` folder into `mods/`.
+
 ## Pinned Baseline
 
 - **LeviLamina SDK**: `26.60.8` (official template baseline commit `b7545256a554a3a223c1c860dbc1f98c9f898913`)
