@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <filesystem>
 #include <iostream>
@@ -18,6 +19,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+static_assert(
+    offsetof(GlowApiV1, poll_result) + sizeof(((GlowApiV1 const*)nullptr)->poll_result) == GLOW_API_V1_0_MIN_SIZE,
+    "GlowApiV1 v1.0 prefix size must remain 64 bytes"
+);
 
 namespace {
 
@@ -374,12 +380,12 @@ void testTagRules() {
         GlowRgbV1 readBack{};
         CHECK(store.readMark(alex, mob1, &readBack) == GLOW_OK && packRgb(readBack) == packRgb(red));
 
-        // Verify user_version upgraded to 3 cleanly
+        // Verify user_version upgraded automatically to 4
         sqlite3_stmt* verStmt{};
         sqlite3*      ro{};
         CHECK(sqlite3_open_v2(reinterpret_cast<char const*>(dbPath.c_str()), &ro, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
         CHECK(sqlite3_prepare_v2(ro, "PRAGMA user_version", -1, &verStmt, nullptr) == SQLITE_OK);
-        CHECK(sqlite3_step(verStmt) == SQLITE_ROW && sqlite3_column_int(verStmt, 0) == 3);
+        CHECK(sqlite3_step(verStmt) == SQLITE_ROW && sqlite3_column_int(verStmt, 0) == 4);
         sqlite3_finalize(verStmt);
         sqlite3_close(ro);
         store.close();
@@ -447,19 +453,38 @@ void testClientStyleConfig() {
     using namespace glow::core;
     ClientStyleConfig defaults{};
     CHECK(defaults.version == 1);
+    CHECK(defaults.enabled == true);
     CHECK(defaults.widthScale == 1.0f);
     CHECK(defaults.haloIntensity == 1.0f);
     CHECK(defaults.darkEdge == StyleOverride::Auto);
     CHECK(defaults.halo == StyleOverride::Auto);
+    CHECK(defaults.toggleKey == "F7");
+    CHECK(defaults.uiKey == "F8");
 
-    ClientStyleConfig custom{1, 1.75f, 0.25f, StyleOverride::Off, StyleOverride::On};
+    ClientStyleConfig custom{};
+    custom.enabled       = false;
+    custom.widthScale    = 1.75f;
+    custom.haloIntensity = 0.25f;
+    custom.darkEdge      = StyleOverride::Off;
+    custom.halo          = StyleOverride::On;
+    custom.toggleKey     = "g";
+    custom.uiKey         = "f9";
     const auto        json = serializeClientStyleJson(custom);
     ClientStyleConfig roundTrip{};
     CHECK(parseClientStyleJson(json, roundTrip));
+    CHECK(roundTrip.enabled == false);
     CHECK(std::abs(roundTrip.widthScale - 1.75f) < 0.001f);
     CHECK(std::abs(roundTrip.haloIntensity - 0.25f) < 0.001f);
     CHECK(roundTrip.darkEdge == StyleOverride::Off);
     CHECK(roundTrip.halo == StyleOverride::On);
+    CHECK(roundTrip.toggleKey == "G");
+    CHECK(roundTrip.uiKey == "F9");
+
+    // Hotkey validation
+    CHECK(parseClientHotkeyCode("F7") == 0x76);
+    CHECK(parseClientHotkeyCode("g") == 'G');
+    CHECK(parseClientHotkeyCode("none") == 0);
+    CHECK(!parseClientHotkeyCode("INVALID_KEY").has_value());
 
     // Override resolution
     OutlineSettings world{true, false, 32};
@@ -471,7 +496,7 @@ void testClientStyleConfig() {
     OutlineSettings autoResolved = applyClientStyleOverrides(world, defaults);
     CHECK(autoResolved == world);
 
-    // Clamping + NaN + unknown fields
+    // Clamping + NaN + unknown fields + v1.1 backward-compat JSON (without enabled/toggleKey/uiKey)
     ClientStyleConfig extreme{};
     extreme.widthScale    = 9.0f;
     extreme.haloIntensity = -3.0f;
@@ -491,6 +516,9 @@ void testClientStyleConfig() {
         "\"darkEdge\": \"ON\", \"halo\": \"Auto\", \"extra\": {\"nested\": [1, true, null]}}",
         withExtra
     ));
+    CHECK(withExtra.enabled == true);
+    CHECK(withExtra.toggleKey == "F7");
+    CHECK(withExtra.uiKey == "F8");
     CHECK(withExtra.widthScale == kMaxWidthScale);
     CHECK(withExtra.haloIntensity == kMinHaloIntensity);
     CHECK(withExtra.darkEdge == StyleOverride::On);
@@ -500,7 +528,203 @@ void testClientStyleConfig() {
     ClientStyleConfig rejected{};
     CHECK(!parseClientStyleJson("{", rejected));
     CHECK(!parseClientStyleJson("{\"darkEdge\": \"maybe\"}", rejected));
+    CHECK(!parseClientStyleJson("{\"toggleKey\": \"NOT_A_KEY\"}", rejected));
     CHECK(!parseClientStyleJson("{\"widthScale\": 1.0} trailing", rejected));
+}
+
+void testTimedMarksAndPulse() {
+    namespace fs = std::filesystem;
+    using namespace glow::host;
+    using namespace glow::core;
+
+    CHECK(computeExpiryPulseAlpha(-10) == 0.0f);
+    CHECK(computeExpiryPulseAlpha(0) == 0.0f);
+    CHECK(computeExpiryPulseAlpha(2000) == 1.0f);
+    CHECK(computeExpiryPulseAlpha(5000) == 1.0f);
+    float minWave = 1.0f;
+    float maxWave = 0.0f;
+    for (int rem = 50; rem < 2000; rem += 50) {
+        const float a = computeExpiryPulseAlpha(rem);
+        CHECK(a >= 0.179f && a <= 1.001f);
+        minWave = (std::min)(minWave, a);
+        maxWave = (std::max)(maxWave, a);
+    }
+    CHECK(minWave < 0.35f && maxWave > 0.85f);
+
+    CHECK(packPaletteEntry(0xAA, 0xBB, 0xCC, 1.0f) == 0x01AABBCCu);
+    CHECK(packPaletteEntry(0xAA, 0xBB, 0xCC, 0.0f) == 0u);
+    const uint32_t halfPacked = packPaletteEntry(0xAA, 0xBB, 0xCC, 0.5f);
+    CHECK((halfPacked & 0x01FFFFFFu) == 0x01AABBCCu);
+    const uint32_t alphaBits = (halfPacked >> 25u) & 127u;
+    CHECK(alphaBits >= 62u && alphaBits <= 65u);
+
+    const fs::path root = fs::temp_directory_path() / "glowbe_unit_test_ttl";
+    fs::remove_all(root);
+    fs::create_directories(root);
+
+    const GlowPlayerKeyV1 alex{10, 20};
+    const GlowTargetKeyV1 timedMob{GLOW_TARGET_ACTOR, 0, 111, 0};
+    const GlowTargetKeyV1 permMob{GLOW_TARGET_ACTOR, 0, 222, 0};
+    const GlowRgbV1       red{255, 0, 0};
+    const GlowRgbV1       blue{0, 0, 255};
+    const int64_t         t0 = 1000000;
+
+    {
+        MarkStorage store;
+        store.reset(root);
+        CHECK(store.ensureOpen());
+        CHECK(store.mutateMarks(std::array{MarkKey{alex, timedMob}}, red, nullptr, t0 + 4000) == GLOW_OK);
+        CHECK(store.mutateMarks(std::array{MarkKey{alex, permMob}}, blue, nullptr, 0) == GLOW_OK);
+
+        GlowMarkInfoV1 info{};
+        CHECK(store.readMarkInfo(alex, timedMob, &info, t0 + 1500) == GLOW_OK);
+        CHECK(packRgb(info.color) == packRgb(red) && info.remaining_ms == 2500ull);
+        CHECK(store.readMarkInfo(alex, permMob, &info, t0 + 1500) == GLOW_OK);
+        CHECK(packRgb(info.color) == packRgb(blue) && info.remaining_ms == 0ull);
+        store.close();
+    }
+
+    {
+        MarkStorage store;
+        store.reset(root);
+        CHECK(store.ensureOpen());
+        GlowRgbV1 colorOut{};
+        CHECK(store.readMark(alex, timedMob, &colorOut, t0 + 3999) == GLOW_OK);
+        CHECK(store.purgeExpiredMarks(t0 + 3999) == 0);
+        CHECK(store.readMark(alex, timedMob, &colorOut, t0 + 4000) == GLOW_NOT_FOUND);
+        const auto beforeRev = store.revision();
+        CHECK(store.purgeExpiredMarks(t0 + 4000) == 1);
+        CHECK(store.revision() > beforeRev);
+        CHECK(store.readMark(alex, permMob, &colorOut, t0 + 999999) == GLOW_OK);
+        store.close();
+    }
+
+    fs::remove_all(root);
+}
+
+void testAdvancedAutoRules() {
+    namespace fs = std::filesystem;
+    using namespace glow::host;
+    using namespace glow::core;
+
+    CHECK(normalizeEntityType("Skeleton") == std::optional<std::string>{"minecraft:skeleton"});
+    CHECK(normalizeEntityType("custom:Boss_1") == std::optional<std::string>{"custom:boss_1"});
+    CHECK(!normalizeEntityType("").has_value());
+    CHECK(!normalizeEntityType("any").has_value());
+    CHECK(!normalizeEntityType("bad type!").has_value());
+
+    auto exprTag = parseAutoRuleExpression("glow_boss");
+    CHECK(exprTag && exprTag->tag == "glow_boss" && canonicalAutoRuleKey(*exprTag) == "glow_boss");
+
+    auto exprFull = parseAutoRuleExpression("\"type=skeleton,range=12,hp<=50%\"");
+    CHECK(exprFull && exprFull->entityType == "minecraft:skeleton" && exprFull->maxDistance == 12.0f
+          && exprFull->maxHealthPct == 50u);
+    CHECK(!parseAutoRuleExpression("type=skeleton,hp<=150%").has_value());
+    CHECK(!parseAutoRuleExpression("range=-5").has_value());
+    CHECK(!parseAutoRuleExpression("unknown=1").has_value());
+
+    const fs::path root = fs::temp_directory_path() / "glowbe_unit_test_v3_to_v4";
+    fs::remove_all(root);
+    const fs::path worldV3   = root / "worldV3";
+    const fs::path worldRule = root / "worldRule";
+    fs::create_directories(worldV3 / "glow");
+    fs::create_directories(worldRule);
+
+    const GlowPlayerKeyV1 alex{1, 10};
+    const GlowPlayerKeyV1 sam{2, 20};
+    const GlowPlayerKeyV1 all{};
+    const GlowTargetKeyV1 mob1{GLOW_TARGET_ACTOR, 0, 901, 0};
+    const GlowRgbV1       red{255, 0, 0};
+    const GlowRgbV1       green{0, 255, 0};
+    const GlowRgbV1       yellow{255, 255, 0};
+    const GlowRgbV1       cyan{0, 255, 255};
+
+    // Genuine schema v3 -> v4 upgrade preserving marks + tag_rules
+    {
+        sqlite3* db{};
+        const auto dbPath = (worldV3 / "glow" / "state.sqlite3").u8string();
+        CHECK(sqlite3_open_v2(reinterpret_cast<char const*>(dbPath.c_str()), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_exec(
+            db,
+            "CREATE TABLE marks (viewer_a INTEGER NOT NULL, viewer_b INTEGER NOT NULL, target_kind INTEGER NOT NULL,"
+            "target_a INTEGER NOT NULL, target_b INTEGER NOT NULL, rgb INTEGER NOT NULL CHECK(rgb BETWEEN 0 AND 16777215),"
+            "PRIMARY KEY(viewer_a, viewer_b, target_kind, target_a, target_b)) WITHOUT ROWID;"
+            "CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1),dark_edge INTEGER NOT NULL CHECK(dark_edge IN (0,1)),"
+            "halo INTEGER NOT NULL CHECK(halo IN (0,1)),max_targets INTEGER NOT NULL CHECK(max_targets BETWEEN 1 AND 254));"
+            "INSERT INTO settings VALUES (1,1,0,32);"
+            "CREATE TABLE tag_rules (viewer_a INTEGER NOT NULL, viewer_b INTEGER NOT NULL,"
+            "tag TEXT NOT NULL CHECK(length(tag) BETWEEN 1 AND 128),rgb INTEGER NOT NULL CHECK(rgb BETWEEN 0 AND 16777215),"
+            "PRIMARY KEY(viewer_a, viewer_b, tag)) WITHOUT ROWID;"
+            "INSERT INTO tag_rules VALUES (0,0,'legacy_tag',65535);"
+            "CREATE TABLE glow_database_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1),part_a INTEGER NOT NULL,part_b INTEGER NOT NULL);"
+            "INSERT INTO glow_database_identity VALUES (1,9,10);"
+            "INSERT INTO marks VALUES (1,10,1,901,0,16711680);"
+            "PRAGMA user_version=3;",
+            nullptr,
+            nullptr,
+            nullptr
+        ) == SQLITE_OK);
+        sqlite3_close(db);
+
+        MarkStorage store;
+        store.reset(worldV3);
+        CHECK(store.ensureOpen());
+        GlowMarkInfoV1 info{};
+        CHECK(store.readMarkInfo(alex, mob1, &info, 1000) == GLOW_OK);
+        CHECK(packRgb(info.color) == packRgb(red) && info.remaining_ms == 0ull);
+        auto migratedRules = store.loadAllAutoRules();
+        CHECK(migratedRules && migratedRules->size() == 1 && migratedRules->front().ruleKey == "legacy_tag");
+        std::array<std::string, 1> legacyTags{"legacy_tag"};
+        CHECK(packRgb(*store.matchTagRule(sam, legacyTags)) == packRgb(cyan));
+        store.close();
+    }
+
+    // Type + Range + HP precedence matching & bulk clear
+    {
+        MarkStorage store;
+        store.reset(worldRule);
+        CHECK(store.ensureOpen());
+        AutoRuleSpec skelBase{};
+        skelBase.entityType = "minecraft:skeleton";
+
+        AutoRuleSpec skelRange{};
+        skelRange.entityType  = "minecraft:skeleton";
+        skelRange.maxDistance = 12.0f;
+
+        AutoRuleSpec skelLowHp{};
+        skelLowHp.entityType   = "minecraft:skeleton";
+        skelLowHp.maxHealthPct = 50u;
+
+        CHECK(store.mutateAutoRules(std::array{AutoRuleKey{all, skelBase}}, green) == GLOW_OK);
+        CHECK(store.mutateAutoRules(std::array{AutoRuleKey{all, skelRange}}, yellow) == GLOW_OK);
+        CHECK(store.mutateAutoRules(std::array{AutoRuleKey{alex, skelLowHp}}, red) == GLOW_OK);
+
+        auto snapAlex = store.snapshotAutoRules(alex);
+        auto snapSam  = store.snapshotAutoRules(sam);
+        CHECK(!snapAlex.onlyTagRules && snapAlex.needsHealth);
+        CHECK(!snapSam.onlyTagRules && !snapSam.needsHealth);
+
+        const std::vector<std::string> noTags;
+        // Alex low-HP skeleton -> viewer rule (red) overrides global rules
+        auto hit1 = MarkStorage::matchAutoRuleSnapshot(snapAlex, noTags, "minecraft:skeleton", 25.0, 10, 20);
+        CHECK(hit1 && packRgb(*hit1) == packRgb(red));
+        // Sam near skeleton (5m <= 12m) -> higher-specificity range rule (yellow) beats bare type rule (green)
+        auto hit2 = MarkStorage::matchAutoRuleSnapshot(snapSam, noTags, "skeleton", 144.0, 20, 20);
+        CHECK(hit2 && packRgb(*hit2) == packRgb(yellow));
+        // Sam far skeleton (13m > 12m) -> falls back to bare type rule (green)
+        auto hit3 = MarkStorage::matchAutoRuleSnapshot(snapSam, noTags, "minecraft:skeleton", 169.0, 20, 20);
+        CHECK(hit3 && packRgb(*hit3) == packRgb(green));
+
+        size_t cleared{};
+        CHECK(store.clearAutoRulesByType(all, "minecraft:skeleton", &cleared) == GLOW_OK && cleared == 2);
+        auto remaining = store.loadAllAutoRules();
+        CHECK(remaining && remaining->size() == 1);
+        CHECK(store.clearAllAutoRules({}, &cleared) == GLOW_OK && cleared == 1);
+        CHECK(!store.hasAutoRules());
+        store.close();
+    }
+
+    fs::remove_all(root);
 }
 
 } // namespace
@@ -512,6 +736,8 @@ int main() {
     testSyncCodec();
     testTagRules();
     testClientStyleConfig();
+    testTimedMarksAndPulse();
+    testAdvancedAutoRules();
     if (gFailures == 0) {
         std::cout << "[PASS] All core, storage, and sync tests passed.\n";
         return 0;

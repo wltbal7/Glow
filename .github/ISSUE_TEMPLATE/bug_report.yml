@@ -1,0 +1,62 @@
+name: Bug Report
+description: Report a bug, crash, sync issue, or rendering anomaly in Glow
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with **Glow**! Please fill in the details below so we can reproduce and fix it quickly.
+  - type: dropdown
+    id: side
+    attributes:
+      label: Affected Side
+      description: Which Glow build(s) were installed when the issue occurred?
+      options:
+        - Both (BDS Server + Windows Client)
+        - Client only (Singleplayer or vanilla/BDS remote)
+        - Server only (LeviLamina BDS)
+        - Public C API consumer mod
+    validations:
+      required: true
+  - type: input
+    id: glow_version
+    attributes:
+      label: Glow Version
+      description: Check your mods/Glow/manifest.json or startup log.
+      placeholder: e.g. 1.2.0
+    validations:
+      required: true
+  - type: input
+    id: mc_version
+    attributes:
+      label: Minecraft Bedrock Version
+      placeholder: e.g. 1.26.60.05 (Client) / 1.26.60.06 (BDS)
+    validations:
+      required: true
+  - type: input
+    id: ll_version
+    attributes:
+      label: LeviLamina Version
+      placeholder: e.g. 26.60.14
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU & Driver Version (if visual/client issue)
+      placeholder: e.g. NVIDIA RTX 4060 Laptop GPU, driver 5xx.xx
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Commands run, world setup, and what happened vs. what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Screenshots
+      description: Paste any Glow lines from logs/latest.log or CrashLogger output (please remove any personal paths if desired).
+      render: text

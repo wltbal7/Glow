@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <string>
 #include <system_error>
 
@@ -25,13 +26,9 @@ Statement prepare(sqlite3* db, char const* sql) {
 
 sqlite3_int64 sqlInteger(uint64_t value) { return std::bit_cast<int64_t>(value); }
 
-int packColorInt(GlowRgbV1 color) {
-    return static_cast<int>(core::packRgb(color));
-}
+int packColorInt(GlowRgbV1 color) { return static_cast<int>(core::packRgb(color)); }
 
-GlowRgbV1 unpackColorInt(int color) {
-    return core::unpackRgb(static_cast<uint32_t>(color));
-}
+GlowRgbV1 unpackColorInt(int color) { return core::unpackRgb(static_cast<uint32_t>(color)); }
 
 bool bindMark(sqlite3_stmt* stmt, core::MarkKey const& mark) {
     return sqlite3_bind_int64(stmt, 1, sqlInteger(mark.viewer.first)) == SQLITE_OK
@@ -41,19 +38,33 @@ bool bindMark(sqlite3_stmt* stmt, core::MarkKey const& mark) {
         && sqlite3_bind_int64(stmt, 5, sqlInteger(mark.target.second)) == SQLITE_OK;
 }
 
-bool bindTagRule(sqlite3_stmt* stmt, core::TagRuleKey const& rule) {
-    return sqlite3_bind_int64(stmt, 1, sqlInteger(rule.viewer.first)) == SQLITE_OK
-        && sqlite3_bind_int64(stmt, 2, sqlInteger(rule.viewer.second)) == SQLITE_OK
+bool bindAutoRuleKey(sqlite3_stmt* stmt, GlowPlayerKeyV1 viewer, std::string_view ruleKey) {
+    return sqlite3_bind_int64(stmt, 1, sqlInteger(viewer.first)) == SQLITE_OK
+        && sqlite3_bind_int64(stmt, 2, sqlInteger(viewer.second)) == SQLITE_OK
         && sqlite3_bind_text(
                stmt,
                3,
-               rule.tag.data(),
-               static_cast<int>(rule.tag.size()),
+               ruleKey.data(),
+               static_cast<int>(ruleKey.size()),
                SQLITE_TRANSIENT
            ) == SQLITE_OK;
 }
 
-std::optional<GlowRgbV1> findBestMatchingRule(
+bool bindTextCol(sqlite3_stmt* stmt, int col, std::string_view text) {
+    return sqlite3_bind_text(
+               stmt,
+               col,
+               text.empty() ? "" : text.data(),
+               static_cast<int>(text.size()),
+               SQLITE_TRANSIENT
+           ) == SQLITE_OK;
+}
+
+bool isExpiredEntry(MarkStorage::MarkEntry const& entry, int64_t nowEpochMs) noexcept {
+    return entry.expiresAtMs > 0 && entry.expiresAtMs <= nowEpochMs;
+}
+
+std::optional<GlowRgbV1> findBestMatchingTagRule(
     std::map<std::string, GlowRgbV1> const& rules,
     std::span<std::string const>            actorTags
 ) {
@@ -72,6 +83,39 @@ std::optional<GlowRgbV1> findBestMatchingRule(
     return matched ? std::optional{bestColor} : std::nullopt;
 }
 
+std::optional<GlowRgbV1> findBestMatchingAutoRule(
+    std::span<MarkStorage::AutoRuleEntry const> rules,
+    std::span<std::string const>                actorTags,
+    std::string_view                            normalizedType,
+    std::optional<double>                       distanceSq,
+    std::optional<int>                          health,
+    std::optional<int>                          maxHealth
+) {
+    for (auto const& entry : rules) {
+        auto const& spec = entry.spec;
+        if (!spec.tag.empty()) {
+            if (std::ranges::find(actorTags, spec.tag) == actorTags.end()) continue;
+        }
+        if (!spec.entityType.empty()) {
+            if (normalizedType.empty() || normalizedType != spec.entityType) continue;
+        }
+        if (spec.maxDistance > 0.0f) {
+            if (!distanceSq || *distanceSq < 0.0) continue;
+            const double limit = static_cast<double>(spec.maxDistance);
+            if (*distanceSq > limit * limit) continue;
+        }
+        if (spec.maxHealthPct > 0u) {
+            if (!health || !maxHealth || *maxHealth <= 0 || *health <= 0) continue;
+            if (static_cast<int64_t>(*health) * 100LL
+                > static_cast<int64_t>(*maxHealth) * static_cast<int64_t>(spec.maxHealthPct)) {
+                continue;
+            }
+        }
+        return entry.color;
+    }
+    return std::nullopt;
+}
+
 bool eraseActorSql(sqlite3* db, sqlite3_int64 actor) {
     auto stmt = prepare(db, "DELETE FROM marks WHERE target_kind=?1 AND target_a=?2 AND target_b=0");
     return stmt && sqlite3_bind_int(stmt.get(), 1, GLOW_TARGET_ACTOR) == SQLITE_OK
@@ -83,6 +127,22 @@ int readSchemaVersion(sqlite3* db) {
     return version && sqlite3_step(version.get()) == SQLITE_ROW ? sqlite3_column_int(version.get(), 0) : -1;
 }
 
+bool tableExists(sqlite3* db, char const* name) {
+    auto stmt = prepare(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1");
+    return stmt && sqlite3_bind_text(stmt.get(), 1, name, -1, SQLITE_STATIC) == SQLITE_OK
+        && sqlite3_step(stmt.get()) == SQLITE_ROW;
+}
+
+bool columnExists(sqlite3* db, char const* tableSql, std::string_view columnName) {
+    auto stmt = prepare(db, tableSql);
+    if (!stmt) return false;
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        auto const* raw = reinterpret_cast<char const*>(sqlite3_column_text(stmt.get(), 1));
+        if (raw && std::string_view(raw) == columnName) return true;
+    }
+    return false;
+}
+
 bool needsSettingsLimitMigration(sqlite3* db) {
     auto stmt = prepare(db, "SELECT sql FROM sqlite_master WHERE type='table' AND name='settings'");
     if (!stmt || sqlite3_step(stmt.get()) != SQLITE_ROW) return false;
@@ -90,6 +150,15 @@ bool needsSettingsLimitMigration(sqlite3* db) {
     if (!text) return false;
     std::string_view ddl(text);
     return ddl.find("BETWEEN 1 AND 32") != std::string_view::npos;
+}
+
+void sortRuleBucket(std::vector<MarkStorage::AutoRuleEntry>& entries) {
+    std::ranges::sort(entries, [](auto const& a, auto const& b) {
+        const int sa = core::autoRuleSpecificity(a.spec);
+        const int sb = core::autoRuleSpecificity(b.spec);
+        if (sa != sb) return sa > sb;
+        return a.ruleKey < b.ruleKey;
+    });
 }
 
 } // namespace
@@ -102,7 +171,8 @@ void MarkStorage::reset(std::filesystem::path const& worldFolder) {
     mColdRemovalJournal.reset(worldFolder);
     mNextAttempt = {};
     mMarksByViewer.clear();
-    mTagRulesByViewer.clear();
+    mAutoRulesByViewer.clear();
+    mNextExpiryMs = 0;
     ++mRevision;
 }
 
@@ -118,14 +188,29 @@ void MarkStorage::close(LogCallback const& log) {
     mColdRemovalJournal.reset();
     mNextAttempt = {};
     mMarksByViewer.clear();
-    mTagRulesByViewer.clear();
+    mAutoRulesByViewer.clear();
+    mNextExpiryMs = 0;
     ++mRevision;
+}
+
+void MarkStorage::recomputeNextExpiryLocked() noexcept {
+    int64_t minExpiry = 0;
+    for (auto const& [viewer, marks] : mMarksByViewer) {
+        (void)viewer;
+        for (auto const& [target, entry] : marks) {
+            (void)target;
+            if (entry.expiresAtMs > 0 && (minExpiry == 0 || entry.expiresAtMs < minExpiry)) {
+                minExpiry = entry.expiresAtMs;
+            }
+        }
+    }
+    mNextExpiryMs = minExpiry;
 }
 
 bool MarkStorage::reloadIndexFromDb() {
     auto stmt = prepare(
         mDb.get(),
-        "SELECT viewer_a,viewer_b,target_kind,target_a,target_b,rgb FROM marks"
+        "SELECT viewer_a,viewer_b,target_kind,target_a,target_b,rgb,expires_at_ms FROM marks"
     );
     if (!stmt) return false;
 
@@ -141,36 +226,58 @@ bool MarkStorage::reloadIndexFromDb() {
             std::bit_cast<uint64_t>(sqlite3_column_int64(stmt.get(), 3)),
             std::bit_cast<uint64_t>(sqlite3_column_int64(stmt.get(), 4))
         };
-        loaded[viewer][target] = unpackColorInt(sqlite3_column_int(stmt.get(), 5));
+        const int64_t expires = std::max<int64_t>(0, sqlite3_column_int64(stmt.get(), 6));
+        loaded[viewer][target] = {unpackColorInt(sqlite3_column_int(stmt.get(), 5)), expires};
     }
     if (step != SQLITE_DONE) return false;
 
-    auto tagStmt = prepare(mDb.get(), "SELECT viewer_a,viewer_b,tag,rgb FROM tag_rules");
-    if (!tagStmt) return false;
+    auto ruleStmt = prepare(
+        mDb.get(),
+        "SELECT viewer_a,viewer_b,rule_key,tag,entity_type,max_distance,max_health_pct,rgb FROM auto_rules"
+    );
+    if (!ruleStmt) return false;
 
-    std::map<core::ViewerIdentity, TagRuleMap> loadedTagRules;
-    while ((step = sqlite3_step(tagStmt.get())) == SQLITE_ROW) {
+    std::map<core::ViewerIdentity, AutoRuleMap> loadedAutoRules;
+    auto readTextCol = [&](int col) -> std::string {
+        auto const* raw = reinterpret_cast<char const*>(sqlite3_column_text(ruleStmt.get(), col));
+        const int   len = sqlite3_column_bytes(ruleStmt.get(), col);
+        return (raw && len > 0) ? std::string(raw, static_cast<size_t>(len)) : std::string{};
+    };
+    while ((step = sqlite3_step(ruleStmt.get())) == SQLITE_ROW) {
         const core::ViewerIdentity viewer{
-            std::bit_cast<uint64_t>(sqlite3_column_int64(tagStmt.get(), 0)),
-            std::bit_cast<uint64_t>(sqlite3_column_int64(tagStmt.get(), 1))
+            std::bit_cast<uint64_t>(sqlite3_column_int64(ruleStmt.get(), 0)),
+            std::bit_cast<uint64_t>(sqlite3_column_int64(ruleStmt.get(), 1))
         };
-        auto const* rawTag = reinterpret_cast<char const*>(sqlite3_column_text(tagStmt.get(), 2));
-        const int   len    = sqlite3_column_bytes(tagStmt.get(), 2);
-        if (!rawTag || len <= 0) continue;
-        std::string tag(rawTag, static_cast<size_t>(len));
-        if (!core::isValidTagName(tag)) continue;
-        loadedTagRules[viewer][std::move(tag)] = unpackColorInt(sqlite3_column_int(tagStmt.get(), 3));
+        std::string       ruleKey = readTextCol(2);
+        core::AutoRuleSpec spec;
+        spec.tag         = readTextCol(3);
+        auto rawType     = readTextCol(4);
+        if (!rawType.empty()) {
+            const auto norm = core::normalizeEntityType(rawType);
+            if (!norm) continue;
+            spec.entityType = *norm;
+        }
+        spec.maxDistance = core::roundDistanceValue(static_cast<float>(sqlite3_column_double(ruleStmt.get(), 5)));
+        const int hpInt  = sqlite3_column_int(ruleStmt.get(), 6);
+        if (hpInt < 0 || hpInt > 100) continue;
+        spec.maxHealthPct = static_cast<uint32_t>(hpInt);
+        if (!core::isValidAutoRuleSpec(spec)) continue;
+        const auto expectedKey = core::canonicalAutoRuleKey(spec);
+        if (ruleKey.empty()) ruleKey = expectedKey;
+        const auto color = unpackColorInt(sqlite3_column_int(ruleStmt.get(), 7));
+        loadedAutoRules[viewer][ruleKey] = {ruleKey, std::move(spec), color};
     }
     if (step != SQLITE_DONE) return false;
 
-    mMarksByViewer    = std::move(loaded);
-    mTagRulesByViewer = std::move(loadedTagRules);
+    mMarksByViewer     = std::move(loaded);
+    mAutoRulesByViewer = std::move(loadedAutoRules);
+    recomputeNextExpiryLocked();
     ++mRevision;
     return true;
 }
 
 void MarkStorage::retryRemovalsInternal() {
-    auto promoteCold = [this](sqlite3*, sqlite3_int64 actor) { return mRemovalJournal.record(actor); };
+    auto      promoteCold   = [this](sqlite3*, sqlite3_int64 actor) { return mRemovalJournal.record(actor); };
     const int beforeChanges = mDb ? sqlite3_total_changes(mDb.get()) : 0;
     mColdRemovalJournal.retry(mDb.get(), promoteCold);
     mRemovalJournal.retry(mDb.get(), eraseActorSql);
@@ -196,7 +303,7 @@ bool MarkStorage::ensureOpen(LogCallback const& log) {
     std::filesystem::create_directories(mFolder / "glow", error);
     if (error) return false;
 
-    const auto file = mFolder / "glow" / "state.sqlite3";
+    const auto file   = mFolder / "glow" / "state.sqlite3";
     sqlite3*   handle{};
     const auto status = sqlite3_open16(file.c_str(), &handle);
     Database   db{handle};
@@ -204,7 +311,7 @@ bool MarkStorage::ensureOpen(LogCallback const& log) {
 
     const auto schema = readSchemaVersion(db.get());
     if (schema < 0) return false;
-    if (schema > 3) {
+    if (schema > 4) {
         if (log) log(true, "Glow cannot use newer world mark schema " + std::to_string(schema));
         return false;
     }
@@ -218,13 +325,14 @@ bool MarkStorage::ensureOpen(LogCallback const& log) {
     if (schema < 2 || state == SQLITE_DONE) {
         if (!exec(db.get(), "BEGIN IMMEDIATE")) return false;
         const auto currentSchema = readSchemaVersion(db.get());
-        if (currentSchema < 0 || currentSchema > 3) return false;
+        if (currentSchema < 0 || currentSchema > 4) return false;
         if (!exec(
                 db.get(),
                 "CREATE TABLE IF NOT EXISTS marks ("
                 "viewer_a INTEGER NOT NULL, viewer_b INTEGER NOT NULL, target_kind INTEGER NOT NULL,"
-                "target_a INTEGER NOT NULL, target_b INTEGER NOT NULL, rgb INTEGER NOT NULL CHECK(rgb BETWEEN 0 AND "
-                "16777215),"
+                "target_a INTEGER NOT NULL, target_b INTEGER NOT NULL, "
+                "rgb INTEGER NOT NULL CHECK(rgb BETWEEN 0 AND 16777215),"
+                "expires_at_ms INTEGER NOT NULL DEFAULT 0,"
                 "PRIMARY KEY(viewer_a, viewer_b, target_kind, target_a, target_b)) WITHOUT ROWID;"
                 "CREATE INDEX IF NOT EXISTS marks_by_target ON marks(target_kind,target_a,target_b);"
                 "CREATE TABLE IF NOT EXISTS settings ("
@@ -233,16 +341,20 @@ bool MarkStorage::ensureOpen(LogCallback const& log) {
                 "halo INTEGER NOT NULL CHECK(halo IN (0,1)),"
                 "max_targets INTEGER NOT NULL CHECK(max_targets BETWEEN 1 AND 254));"
                 "INSERT OR IGNORE INTO settings VALUES (1,1,0,32);"
-                "CREATE TABLE IF NOT EXISTS tag_rules ("
+                "CREATE TABLE IF NOT EXISTS auto_rules ("
                 "viewer_a INTEGER NOT NULL, viewer_b INTEGER NOT NULL,"
-                "tag TEXT NOT NULL CHECK(length(tag) BETWEEN 1 AND 128),"
+                "rule_key TEXT NOT NULL CHECK(length(rule_key) BETWEEN 1 AND 256),"
+                "tag TEXT NOT NULL DEFAULT '',"
+                "entity_type TEXT NOT NULL DEFAULT '',"
+                "max_distance REAL NOT NULL DEFAULT 0.0,"
+                "max_health_pct INTEGER NOT NULL DEFAULT 0 CHECK(max_health_pct BETWEEN 0 AND 100),"
                 "rgb INTEGER NOT NULL CHECK(rgb BETWEEN 0 AND 16777215),"
-                "PRIMARY KEY(viewer_a, viewer_b, tag)) WITHOUT ROWID;"
+                "PRIMARY KEY(viewer_a, viewer_b, rule_key)) WITHOUT ROWID;"
                 "CREATE TABLE IF NOT EXISTS glow_database_identity("
                 "singleton INTEGER PRIMARY KEY CHECK(singleton=1),part_a INTEGER NOT NULL,part_b INTEGER NOT NULL);"
                 "INSERT INTO glow_database_identity SELECT 1,random(),random() "
                 "WHERE NOT EXISTS(SELECT 1 FROM glow_database_identity);"
-                "PRAGMA user_version=3; COMMIT;"
+                "PRAGMA user_version=4; COMMIT;"
             )) {
             exec(db.get(), "ROLLBACK");
             if (log) log(true, "Glow could not open its world mark database");
@@ -267,19 +379,39 @@ bool MarkStorage::ensureOpen(LogCallback const& log) {
                 }
             }
         }
-        if (schema == 2) {
+        if (schema < 4) {
             if (!exec(db.get(), "BEGIN IMMEDIATE")) return false;
-            if (!exec(
+            bool ok = true;
+            if (!columnExists(db.get(), "PRAGMA table_info(marks)", "expires_at_ms")) {
+                ok = exec(db.get(), "ALTER TABLE marks ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 0;");
+            }
+            if (ok) {
+                ok = exec(
                     db.get(),
-                    "CREATE TABLE IF NOT EXISTS tag_rules ("
+                    "CREATE TABLE IF NOT EXISTS auto_rules ("
                     "viewer_a INTEGER NOT NULL, viewer_b INTEGER NOT NULL,"
-                    "tag TEXT NOT NULL CHECK(length(tag) BETWEEN 1 AND 128),"
+                    "rule_key TEXT NOT NULL CHECK(length(rule_key) BETWEEN 1 AND 256),"
+                    "tag TEXT NOT NULL DEFAULT '',"
+                    "entity_type TEXT NOT NULL DEFAULT '',"
+                    "max_distance REAL NOT NULL DEFAULT 0.0,"
+                    "max_health_pct INTEGER NOT NULL DEFAULT 0 CHECK(max_health_pct BETWEEN 0 AND 100),"
                     "rgb INTEGER NOT NULL CHECK(rgb BETWEEN 0 AND 16777215),"
-                    "PRIMARY KEY(viewer_a, viewer_b, tag)) WITHOUT ROWID;"
-                    "PRAGMA user_version=3; COMMIT;"
-                )) {
+                    "PRIMARY KEY(viewer_a, viewer_b, rule_key)) WITHOUT ROWID;"
+                );
+            }
+            if (ok && tableExists(db.get(), "tag_rules")) {
+                ok = exec(
+                    db.get(),
+                    "INSERT OR IGNORE INTO auto_rules "
+                    "(viewer_a, viewer_b, rule_key, tag, entity_type, max_distance, max_health_pct, rgb) "
+                    "SELECT viewer_a, viewer_b, tag, tag, '', 0.0, 0, rgb FROM tag_rules;"
+                    "DROP TABLE tag_rules;"
+                );
+            }
+            if (ok) ok = exec(db.get(), "PRAGMA user_version=4; COMMIT;");
+            if (!ok) {
                 exec(db.get(), "ROLLBACK");
-                if (log) log(true, "Glow could not migrate its world mark database");
+                if (log) log(true, "Glow could not migrate its world mark database to schema v4");
                 return false;
             }
         }
@@ -287,7 +419,7 @@ bool MarkStorage::ensureOpen(LogCallback const& log) {
 
     auto settingsStmt = prepare(db.get(), "SELECT dark_edge,halo,max_targets FROM settings WHERE id=1");
     if (!settingsStmt || sqlite3_step(settingsStmt.get()) != SQLITE_ROW) return false;
-    const auto loadedMax = static_cast<uint32_t>(sqlite3_column_int(settingsStmt.get(), 2));
+    const auto                  loadedMax = static_cast<uint32_t>(sqlite3_column_int(settingsStmt.get(), 2));
     const core::OutlineSettings loadedSettings{
         sqlite3_column_int(settingsStmt.get(), 0) != 0,
         sqlite3_column_int(settingsStmt.get(), 1) != 0,
@@ -317,6 +449,8 @@ bool MarkStorage::ensureOpen(LogCallback const& log) {
     if (!reloadIndexFromDb()) {
         mDb.reset();
         mMarksByViewer.clear();
+        mAutoRulesByViewer.clear();
+        mNextExpiryMs = 0;
         return false;
     }
     return true;
@@ -329,15 +463,18 @@ void MarkStorage::retryPendingRemovals() {
 uint32_t MarkStorage::mutateMarks(
     std::span<core::MarkKey const> rows,
     std::optional<GlowRgbV1>       color,
-    size_t*                        changed
+    size_t*                        changed,
+    int64_t                        expiresAtMs
 ) {
-    if (!std::ranges::all_of(rows, core::isValidMarkKey)) return GLOW_INVALID_ARGUMENT;
+    if (expiresAtMs < 0 || !std::ranges::all_of(rows, core::isValidMarkKey)) return GLOW_INVALID_ARGUMENT;
     if (!mDb) return mFolder.empty() ? GLOW_NO_WORLD : GLOW_STORAGE_ERROR;
 
-    auto*      db  = mDb.get();
+    auto*       db  = mDb.get();
     char const* sql = color
-                        ? "INSERT INTO marks VALUES (?1,?2,?3,?4,?5,?6) "
-                          "ON CONFLICT DO UPDATE SET rgb=excluded.rgb WHERE rgb<>excluded.rgb"
+                        ? "INSERT INTO marks (viewer_a,viewer_b,target_kind,target_a,target_b,rgb,expires_at_ms) "
+                          "VALUES (?1,?2,?3,?4,?5,?6,?7) "
+                          "ON CONFLICT DO UPDATE SET rgb=excluded.rgb, expires_at_ms=excluded.expires_at_ms "
+                          "WHERE rgb<>excluded.rgb OR expires_at_ms<>excluded.expires_at_ms"
                         : "DELETE FROM marks WHERE viewer_a=?1 AND viewer_b=?2 "
                           "AND target_kind=?3 AND target_a=?4 AND target_b=?5";
     auto stmt = prepare(db, sql);
@@ -346,7 +483,9 @@ uint32_t MarkStorage::mutateMarks(
     size_t count = 0;
     for (auto const& mark : rows) {
         if (!bindMark(stmt.get(), mark)
-            || (color && sqlite3_bind_int(stmt.get(), 6, packColorInt(*color)) != SQLITE_OK)
+            || (color
+                && (sqlite3_bind_int(stmt.get(), 6, packColorInt(*color)) != SQLITE_OK
+                    || sqlite3_bind_int64(stmt.get(), 7, expiresAtMs) != SQLITE_OK))
             || sqlite3_step(stmt.get()) != SQLITE_DONE) {
             stmt.reset();
             exec(db, "ROLLBACK");
@@ -367,21 +506,25 @@ uint32_t MarkStorage::mutateMarks(
             const auto viewerKey = core::viewerIdentity(mark.viewer);
             const auto targetKey = core::targetIdentity(mark.target);
             if (color) {
-                mMarksByViewer[viewerKey][targetKey] = *color;
-            } else {
-                if (auto vIt = mMarksByViewer.find(viewerKey); vIt != mMarksByViewer.end()) {
-                    vIt->second.erase(targetKey);
-                    if (vIt->second.empty()) mMarksByViewer.erase(vIt);
-                }
+                mMarksByViewer[viewerKey][targetKey] = {*color, expiresAtMs};
+            } else if (auto vIt = mMarksByViewer.find(viewerKey); vIt != mMarksByViewer.end()) {
+                vIt->second.erase(targetKey);
+                if (vIt->second.empty()) mMarksByViewer.erase(vIt);
             }
         }
+        recomputeNextExpiryLocked();
         ++mRevision;
     }
     if (changed) *changed = count;
     return GLOW_OK;
 }
 
-uint32_t MarkStorage::readMark(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, GlowRgbV1* output) const {
+uint32_t MarkStorage::readMark(
+    GlowPlayerKeyV1 viewer,
+    GlowTargetKeyV1 target,
+    GlowRgbV1*      output,
+    int64_t         nowEpochMs
+) const {
     const core::MarkKey mark{viewer, target};
     if (!output || !core::isValidMarkKey(mark)) return GLOW_INVALID_ARGUMENT;
     if (!mDb) return mFolder.empty() ? GLOW_NO_WORLD : GLOW_STORAGE_ERROR;
@@ -389,50 +532,116 @@ uint32_t MarkStorage::readMark(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, G
     const auto vIt = mMarksByViewer.find(core::viewerIdentity(viewer));
     if (vIt == mMarksByViewer.end()) return GLOW_NOT_FOUND;
     const auto tIt = vIt->second.find(core::targetIdentity(target));
-    if (tIt == vIt->second.end()) return GLOW_NOT_FOUND;
-    *output = tIt->second;
+    if (tIt == vIt->second.end() || isExpiredEntry(tIt->second, nowEpochMs)) return GLOW_NOT_FOUND;
+    *output = tIt->second.color;
     return GLOW_OK;
 }
 
-std::optional<std::vector<core::StoredMark>> MarkStorage::loadViewerMarks(GlowPlayerKeyV1 viewer) const {
+uint32_t MarkStorage::readMarkInfo(
+    GlowPlayerKeyV1 viewer,
+    GlowTargetKeyV1 target,
+    GlowMarkInfoV1* output,
+    int64_t         nowEpochMs
+) const {
+    const core::MarkKey mark{viewer, target};
+    if (!output || !core::isValidMarkKey(mark)) return GLOW_INVALID_ARGUMENT;
+    if (!mDb) return mFolder.empty() ? GLOW_NO_WORLD : GLOW_STORAGE_ERROR;
+
+    const auto vIt = mMarksByViewer.find(core::viewerIdentity(viewer));
+    if (vIt == mMarksByViewer.end()) return GLOW_NOT_FOUND;
+    const auto tIt = vIt->second.find(core::targetIdentity(target));
+    if (tIt == vIt->second.end() || isExpiredEntry(tIt->second, nowEpochMs)) return GLOW_NOT_FOUND;
+
+    std::memset(output, 0, sizeof(*output));
+    output->color = tIt->second.color;
+    output->remaining_ms =
+        tIt->second.expiresAtMs > 0 ? static_cast<uint64_t>(tIt->second.expiresAtMs - nowEpochMs) : 0ull;
+    return GLOW_OK;
+}
+
+size_t MarkStorage::purgeExpiredMarks(int64_t nowEpochMs) {
+    if (!mDb || mNextExpiryMs == 0 || nowEpochMs < mNextExpiryMs) return 0;
+
+    auto stmt = prepare(mDb.get(), "DELETE FROM marks WHERE expires_at_ms>0 AND expires_at_ms<=?1");
+    if (!stmt || sqlite3_bind_int64(stmt.get(), 1, nowEpochMs) != SQLITE_OK
+        || sqlite3_step(stmt.get()) != SQLITE_DONE) {
+        return 0;
+    }
+    const size_t sqlChanged = static_cast<size_t>(sqlite3_changes(mDb.get()));
+
+    size_t erased = 0;
+    for (auto vIt = mMarksByViewer.begin(); vIt != mMarksByViewer.end();) {
+        erased += std::erase_if(vIt->second, [&](auto const& pair) {
+            return isExpiredEntry(pair.second, nowEpochMs);
+        });
+        if (vIt->second.empty()) vIt = mMarksByViewer.erase(vIt);
+        else ++vIt;
+    }
+    recomputeNextExpiryLocked();
+    if (erased > 0 || sqlChanged > 0) ++mRevision;
+    return erased;
+}
+
+std::optional<std::vector<core::StoredMark>> MarkStorage::loadViewerMarks(
+    GlowPlayerKeyV1 viewer,
+    int64_t         nowEpochMs
+) const {
     if (!mDb) return std::nullopt;
     std::vector<core::StoredMark> rows;
     if (const auto vIt = mMarksByViewer.find(core::viewerIdentity(viewer)); vIt != mMarksByViewer.end()) {
         rows.reserve(vIt->second.size());
-        for (auto const& [targetId, color] : vIt->second) {
+        for (auto const& [targetId, entry] : vIt->second) {
+            if (isExpiredEntry(entry, nowEpochMs)) continue;
             auto const [kind, first, second] = targetId;
-            rows.push_back({{kind, 0, first, second}, color});
+            rows.push_back({{kind, 0, first, second}, entry.color, entry.expiresAtMs});
         }
     }
     return rows;
 }
 
-uint32_t MarkStorage::mutateTagRules(
-    std::span<core::TagRuleKey const> rows,
-    std::optional<GlowRgbV1>          color,
-    size_t*                           changed
+uint32_t MarkStorage::mutateAutoRules(
+    std::span<core::AutoRuleKey const> rows,
+    std::optional<GlowRgbV1>           color,
+    size_t*                            changed
 ) {
-    if (!std::ranges::all_of(rows, core::isValidTagRuleKey)) return GLOW_INVALID_ARGUMENT;
+    if (!std::ranges::all_of(rows, core::isValidAutoRuleKey)) return GLOW_INVALID_ARGUMENT;
     if (!mDb) return mFolder.empty() ? GLOW_NO_WORLD : GLOW_STORAGE_ERROR;
 
     auto*       db  = mDb.get();
     char const* sql = color
-                        ? "INSERT INTO tag_rules VALUES (?1,?2,?3,?4) "
-                          "ON CONFLICT DO UPDATE SET rgb=excluded.rgb WHERE rgb<>excluded.rgb"
-                        : "DELETE FROM tag_rules WHERE viewer_a=?1 AND viewer_b=?2 AND tag=?3";
+                        ? "INSERT INTO auto_rules "
+                          "(viewer_a,viewer_b,rule_key,tag,entity_type,max_distance,max_health_pct,rgb) "
+                          "VALUES (?1,?2,?3,?4,?5,?6,?7,?8) "
+                          "ON CONFLICT DO UPDATE SET "
+                          "tag=excluded.tag,entity_type=excluded.entity_type,"
+                          "max_distance=excluded.max_distance,max_health_pct=excluded.max_health_pct,"
+                          "rgb=excluded.rgb "
+                          "WHERE rgb<>excluded.rgb"
+                        : "DELETE FROM auto_rules WHERE viewer_a=?1 AND viewer_b=?2 AND rule_key=?3";
     auto stmt = prepare(db, sql);
     if (!stmt || !exec(db, "BEGIN IMMEDIATE")) return GLOW_STORAGE_ERROR;
 
+    std::vector<std::string> keys;
+    keys.reserve(rows.size());
     size_t count = 0;
     for (auto const& rule : rows) {
-        if (!bindTagRule(stmt.get(), rule)
-            || (color && sqlite3_bind_int(stmt.get(), 4, packColorInt(*color)) != SQLITE_OK)
-            || sqlite3_step(stmt.get()) != SQLITE_DONE) {
+        const auto ruleKey = core::canonicalAutoRuleKey(rule.spec);
+        bool       ok      = bindAutoRuleKey(stmt.get(), rule.viewer, ruleKey);
+        if (ok && color) {
+            ok = bindTextCol(stmt.get(), 4, rule.spec.tag)
+              && bindTextCol(stmt.get(), 5, rule.spec.entityType)
+              && sqlite3_bind_double(stmt.get(), 6, static_cast<double>(core::roundDistanceValue(rule.spec.maxDistance)))
+                     == SQLITE_OK
+              && sqlite3_bind_int(stmt.get(), 7, static_cast<int>(rule.spec.maxHealthPct)) == SQLITE_OK
+              && sqlite3_bind_int(stmt.get(), 8, packColorInt(*color)) == SQLITE_OK;
+        }
+        if (!ok || sqlite3_step(stmt.get()) != SQLITE_DONE) {
             stmt.reset();
             exec(db, "ROLLBACK");
             return GLOW_STORAGE_ERROR;
         }
         count += static_cast<size_t>(sqlite3_changes(db));
+        keys.push_back(ruleKey);
         sqlite3_reset(stmt.get());
     }
     stmt.reset();
@@ -442,13 +651,16 @@ uint32_t MarkStorage::mutateTagRules(
     }
 
     if (count > 0) {
-        for (auto const& rule : rows) {
-            const auto viewerKey = core::viewerIdentity(rule.viewer);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto  viewerKey = core::viewerIdentity(rows[i].viewer);
+            auto const& ruleKey   = keys[i];
             if (color) {
-                mTagRulesByViewer[viewerKey][rule.tag] = *color;
-            } else if (auto vIt = mTagRulesByViewer.find(viewerKey); vIt != mTagRulesByViewer.end()) {
-                vIt->second.erase(rule.tag);
-                if (vIt->second.empty()) mTagRulesByViewer.erase(vIt);
+                auto normalizedSpec        = rows[i].spec;
+                normalizedSpec.maxDistance = core::roundDistanceValue(normalizedSpec.maxDistance);
+                mAutoRulesByViewer[viewerKey][ruleKey] = {ruleKey, std::move(normalizedSpec), *color};
+            } else if (auto vIt = mAutoRulesByViewer.find(viewerKey); vIt != mAutoRulesByViewer.end()) {
+                vIt->second.erase(ruleKey);
+                if (vIt->second.empty()) mAutoRulesByViewer.erase(vIt);
             }
         }
         ++mRevision;
@@ -457,53 +669,243 @@ uint32_t MarkStorage::mutateTagRules(
     return GLOW_OK;
 }
 
-std::optional<std::vector<core::StoredTagRule>> MarkStorage::loadAllTagRules() const {
+uint32_t MarkStorage::clearAutoRulesByType(
+    std::optional<GlowPlayerKeyV1> viewer,
+    std::string_view               normalizedType,
+    size_t*                        changed
+) {
+    if (normalizedType.empty()) return GLOW_INVALID_ARGUMENT;
+    if (viewer && !core::isWildcardPlayerKey(*viewer) && !core::isValidPlayerKey(*viewer)) return GLOW_INVALID_ARGUMENT;
+    if (!mDb) return mFolder.empty() ? GLOW_NO_WORLD : GLOW_STORAGE_ERROR;
+
+    auto*       db = mDb.get();
+    char const* sql = viewer
+                        ? "DELETE FROM auto_rules WHERE viewer_a=?1 AND viewer_b=?2 AND entity_type=?3"
+                        : "DELETE FROM auto_rules WHERE entity_type=?1";
+    auto        stmt = prepare(db, sql);
+    if (!stmt || !exec(db, "BEGIN IMMEDIATE")) return GLOW_STORAGE_ERROR;
+
+    bool ok = false;
+    if (viewer) {
+        ok = sqlite3_bind_int64(stmt.get(), 1, sqlInteger(viewer->first)) == SQLITE_OK
+          && sqlite3_bind_int64(stmt.get(), 2, sqlInteger(viewer->second)) == SQLITE_OK
+          && bindTextCol(stmt.get(), 3, normalizedType);
+    } else {
+        ok = bindTextCol(stmt.get(), 1, normalizedType);
+    }
+    if (!ok || sqlite3_step(stmt.get()) != SQLITE_DONE) {
+        stmt.reset();
+        exec(db, "ROLLBACK");
+        return GLOW_STORAGE_ERROR;
+    }
+    const size_t count = static_cast<size_t>(sqlite3_changes(db));
+    stmt.reset();
+    if (!exec(db, "COMMIT")) {
+        exec(db, "ROLLBACK");
+        return GLOW_STORAGE_ERROR;
+    }
+
+    if (count > 0) {
+        if (viewer) {
+            if (auto vIt = mAutoRulesByViewer.find(core::viewerIdentity(*viewer)); vIt != mAutoRulesByViewer.end()) {
+                std::erase_if(vIt->second, [&](auto const& pair) { return pair.second.spec.entityType == normalizedType; });
+                if (vIt->second.empty()) mAutoRulesByViewer.erase(vIt);
+            }
+        } else {
+            for (auto vIt = mAutoRulesByViewer.begin(); vIt != mAutoRulesByViewer.end();) {
+                std::erase_if(vIt->second, [&](auto const& pair) { return pair.second.spec.entityType == normalizedType; });
+                if (vIt->second.empty()) vIt = mAutoRulesByViewer.erase(vIt);
+                else ++vIt;
+            }
+        }
+        ++mRevision;
+    }
+    if (changed) *changed = count;
+    return GLOW_OK;
+}
+
+uint32_t MarkStorage::clearAllAutoRules(
+    std::span<GlowPlayerKeyV1 const> viewers,
+    size_t*                          changed
+) {
+    if (!std::ranges::all_of(viewers, [](GlowPlayerKeyV1 v) {
+            return core::isWildcardPlayerKey(v) || core::isValidPlayerKey(v);
+        })) {
+        return GLOW_INVALID_ARGUMENT;
+    }
+    if (!mDb) return mFolder.empty() ? GLOW_NO_WORLD : GLOW_STORAGE_ERROR;
+
+    auto*       db   = mDb.get();
+    char const* sql  = viewers.empty() ? "DELETE FROM auto_rules" : "DELETE FROM auto_rules WHERE viewer_a=?1 AND viewer_b=?2";
+    auto        stmt = prepare(db, sql);
+    if (!stmt || !exec(db, "BEGIN IMMEDIATE")) return GLOW_STORAGE_ERROR;
+
+    size_t count = 0;
+    if (viewers.empty()) {
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            stmt.reset();
+            exec(db, "ROLLBACK");
+            return GLOW_STORAGE_ERROR;
+        }
+        count = static_cast<size_t>(sqlite3_changes(db));
+    } else {
+        for (auto const& viewer : viewers) {
+            if (sqlite3_bind_int64(stmt.get(), 1, sqlInteger(viewer.first)) != SQLITE_OK
+                || sqlite3_bind_int64(stmt.get(), 2, sqlInteger(viewer.second)) != SQLITE_OK
+                || sqlite3_step(stmt.get()) != SQLITE_DONE) {
+                stmt.reset();
+                exec(db, "ROLLBACK");
+                return GLOW_STORAGE_ERROR;
+            }
+            count += static_cast<size_t>(sqlite3_changes(db));
+            sqlite3_reset(stmt.get());
+        }
+    }
+    stmt.reset();
+    if (!exec(db, "COMMIT")) {
+        exec(db, "ROLLBACK");
+        return GLOW_STORAGE_ERROR;
+    }
+
+    if (count > 0) {
+        if (viewers.empty()) {
+            mAutoRulesByViewer.clear();
+        } else {
+            for (auto const& viewer : viewers) {
+                mAutoRulesByViewer.erase(core::viewerIdentity(viewer));
+            }
+        }
+        ++mRevision;
+    }
+    if (changed) *changed = count;
+    return GLOW_OK;
+}
+
+uint32_t MarkStorage::mutateTagRules(
+    std::span<core::TagRuleKey const> rows,
+    std::optional<GlowRgbV1>          color,
+    size_t*                           changed
+) {
+    if (!std::ranges::all_of(rows, core::isValidTagRuleKey)) return GLOW_INVALID_ARGUMENT;
+    std::vector<core::AutoRuleKey> adapted;
+    adapted.reserve(rows.size());
+    for (auto const& row : rows) {
+        core::AutoRuleSpec spec;
+        spec.tag = row.tag;
+        adapted.push_back({row.viewer, std::move(spec)});
+    }
+    return mutateAutoRules(adapted, color, changed);
+}
+
+std::optional<std::vector<core::StoredAutoRule>> MarkStorage::loadAllAutoRules() const {
     if (!mDb) return std::nullopt;
-    std::vector<core::StoredTagRule> rows;
-    for (auto const& [viewer, rules] : mTagRulesByViewer) {
-        for (auto const& [tag, color] : rules) {
-            rows.push_back({{viewer.first, viewer.second}, tag, color});
+    std::vector<core::StoredAutoRule> rows;
+    for (auto const& [viewer, rules] : mAutoRulesByViewer) {
+        for (auto const& [key, entry] : rules) {
+            (void)key;
+            rows.push_back({{viewer.first, viewer.second}, entry.ruleKey, entry.spec, entry.color});
         }
     }
     return rows;
 }
 
-MarkStorage::TagRuleSnapshot MarkStorage::snapshotTagRules(GlowPlayerKeyV1 viewer) const {
-    TagRuleSnapshot snapshot;
-    if (!mDb || mTagRulesByViewer.empty()) return snapshot;
-    if (core::isValidPlayerKey(viewer)) {
-        if (auto vIt = mTagRulesByViewer.find(core::viewerIdentity(viewer)); vIt != mTagRulesByViewer.end()) {
-            snapshot.viewerRules = vIt->second;
+std::optional<std::vector<core::StoredTagRule>> MarkStorage::loadAllTagRules() const {
+    if (!mDb) return std::nullopt;
+    std::vector<core::StoredTagRule> rows;
+    for (auto const& [viewer, rules] : mAutoRulesByViewer) {
+        for (auto const& [key, entry] : rules) {
+            if (!entry.spec.tag.empty() && entry.spec.entityType.empty() && entry.spec.maxDistance <= 0.0f
+                && entry.spec.maxHealthPct == 0u) {
+                rows.push_back({{viewer.first, viewer.second}, key, entry.color});
+            }
         }
     }
-    if (auto gIt = mTagRulesByViewer.find(core::ViewerIdentity{0, 0}); gIt != mTagRulesByViewer.end()) {
-        snapshot.globalRules = gIt->second;
+    return rows;
+}
+
+MarkStorage::AutoRuleSnapshot MarkStorage::snapshotAutoRules(GlowPlayerKeyV1 viewer) const {
+    AutoRuleSnapshot snapshot;
+    if (!mDb || mAutoRulesByViewer.empty()) return snapshot;
+
+    auto collectBucket = [&](AutoRuleMap const& src, std::vector<AutoRuleEntry>& dst) {
+        dst.reserve(src.size());
+        for (auto const& [key, entry] : src) {
+            (void)key;
+            if (!entry.spec.entityType.empty() || entry.spec.maxDistance > 0.0f || entry.spec.maxHealthPct > 0u
+                || entry.spec.tag.empty()) {
+                snapshot.onlyTagRules = false;
+            }
+            if (entry.spec.maxHealthPct > 0u) snapshot.needsHealth = true;
+            dst.push_back(entry);
+        }
+        sortRuleBucket(dst);
+    };
+
+    if (core::isValidPlayerKey(viewer)) {
+        if (auto vIt = mAutoRulesByViewer.find(core::viewerIdentity(viewer)); vIt != mAutoRulesByViewer.end()) {
+            collectBucket(vIt->second, snapshot.viewerRules);
+        }
+    }
+    if (auto gIt = mAutoRulesByViewer.find(core::ViewerIdentity{0, 0}); gIt != mAutoRulesByViewer.end()) {
+        collectBucket(gIt->second, snapshot.globalRules);
     }
     return snapshot;
+}
+
+MarkStorage::TagRuleSnapshot MarkStorage::snapshotTagRules(GlowPlayerKeyV1 viewer) const {
+    TagRuleSnapshot snapshot;
+    if (!mDb || mAutoRulesByViewer.empty()) return snapshot;
+    auto extractTagRules = [](AutoRuleMap const& src, std::map<std::string, GlowRgbV1>& dst) {
+        for (auto const& [key, entry] : src) {
+            if (!entry.spec.tag.empty() && entry.spec.entityType.empty() && entry.spec.maxDistance <= 0.0f
+                && entry.spec.maxHealthPct == 0u) {
+                dst.emplace(key, entry.color);
+            }
+        }
+    };
+    if (core::isValidPlayerKey(viewer)) {
+        if (auto vIt = mAutoRulesByViewer.find(core::viewerIdentity(viewer)); vIt != mAutoRulesByViewer.end()) {
+            extractTagRules(vIt->second, snapshot.viewerRules);
+        }
+    }
+    if (auto gIt = mAutoRulesByViewer.find(core::ViewerIdentity{0, 0}); gIt != mAutoRulesByViewer.end()) {
+        extractTagRules(gIt->second, snapshot.globalRules);
+    }
+    return snapshot;
+}
+
+std::optional<GlowRgbV1> MarkStorage::matchAutoRuleSnapshot(
+    AutoRuleSnapshot const&      snapshot,
+    std::span<std::string const> actorTags,
+    std::string_view             actorTypeName,
+    std::optional<double>        distanceSq,
+    std::optional<int>           health,
+    std::optional<int>           maxHealth
+) {
+    if (snapshot.empty()) return std::nullopt;
+    std::string normalizedType;
+    if (!actorTypeName.empty()) {
+        if (const auto norm = core::normalizeEntityType(actorTypeName)) normalizedType = *norm;
+    }
+    if (auto hit = findBestMatchingAutoRule(snapshot.viewerRules, actorTags, normalizedType, distanceSq, health, maxHealth)) {
+        return hit;
+    }
+    return findBestMatchingAutoRule(snapshot.globalRules, actorTags, normalizedType, distanceSq, health, maxHealth);
 }
 
 std::optional<GlowRgbV1> MarkStorage::matchTagRule(
     GlowPlayerKeyV1              viewer,
     std::span<std::string const> actorTags
 ) const {
-    if (!mDb || mTagRulesByViewer.empty() || actorTags.empty()) return std::nullopt;
-    if (core::isValidPlayerKey(viewer)) {
-        if (auto vIt = mTagRulesByViewer.find(core::viewerIdentity(viewer)); vIt != mTagRulesByViewer.end()) {
-            if (auto hit = findBestMatchingRule(vIt->second, actorTags)) return hit;
-        }
-    }
-    if (auto gIt = mTagRulesByViewer.find(core::ViewerIdentity{0, 0}); gIt != mTagRulesByViewer.end()) {
-        if (auto hit = findBestMatchingRule(gIt->second, actorTags)) return hit;
-    }
-    return std::nullopt;
+    return matchTagRuleSnapshot(snapshotTagRules(viewer), actorTags);
 }
 
 std::optional<GlowRgbV1> MarkStorage::matchTagRuleSnapshot(
     TagRuleSnapshot const&       snapshot,
     std::span<std::string const> actorTags
 ) {
-    if (auto hit = findBestMatchingRule(snapshot.viewerRules, actorTags)) return hit;
-    return findBestMatchingRule(snapshot.globalRules, actorTags);
+    if (auto hit = findBestMatchingTagRule(snapshot.viewerRules, actorTags)) return hit;
+    return findBestMatchingTagRule(snapshot.globalRules, actorTags);
 }
 
 bool MarkStorage::updateSettings(core::OutlineSettings updated) {
@@ -534,7 +936,10 @@ bool MarkStorage::forgetActor(int64_t actorRawId) {
             if (vIt->second.empty()) vIt = mMarksByViewer.erase(vIt);
             else ++vIt;
         }
-        if (erasedAny) ++mRevision;
+        if (erasedAny) {
+            recomputeNextExpiryLocked();
+            ++mRevision;
+        }
     };
 
     if (mDb && eraseActorSql(mDb.get(), actorRawId)) {

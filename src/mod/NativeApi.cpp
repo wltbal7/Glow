@@ -17,8 +17,23 @@ uint32_t getMark(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, GlowRgbV1* outp
     return status == GLOW_NO_WORLD ? glow::sync::readRemoteMark(viewer, target, output) : status;
 }
 
+uint32_t getMarkInfo(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, GlowMarkInfoV1* output) {
+    const auto status = glow::host::readMarkInfo(viewer, target, output);
+    return status == GLOW_NO_WORLD ? glow::sync::readRemoteMarkInfo(viewer, target, output) : status;
+}
+
 uint32_t requestSet(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, GlowRgbV1 color, uint64_t* id) {
     return glow::sync::requestRemoteMark({viewer, target}, color, id);
+}
+
+uint32_t requestSetWithTtl(
+    GlowPlayerKeyV1 viewer,
+    GlowTargetKeyV1 target,
+    GlowRgbV1       color,
+    uint64_t        durationMs,
+    uint64_t*       id
+) {
+    return glow::sync::requestRemoteMarkWithTtl({viewer, target}, color, durationMs, id);
 }
 
 uint32_t requestClear(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, uint64_t* id) {
@@ -37,7 +52,12 @@ extern "C" GlowApiV1 const* glowGetApiV1(void) {
         &getContext,
         &requestSet,
         &requestClear,
-        &glow::sync::pollRemoteResult
+        &glow::sync::pollRemoteResult,
+        &glow::host::setMarkWithTtl,
+        &getMarkInfo,
+        &requestSetWithTtl,
+        &glow::host::setAutoRule,
+        &glow::host::clearAutoRule
     };
     return &api;
 }

@@ -25,12 +25,37 @@ inline constexpr float kMaxWidthScale    = 2.0f;
 inline constexpr float kMinHaloIntensity = 0.0f;
 inline constexpr float kMaxHaloIntensity = 2.0f;
 
+inline constexpr std::array<char const*, 19> kClientHotkeyNames{
+    "NONE",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+    "G",
+    "H",
+    "J",
+    "K",
+    "L",
+    "O",
+    "P",
+    "V",
+    "B",
+    "N",
+    "M"
+};
+
 struct ClientStyleConfig {
     int           version{1};
+    bool          enabled{true};
     float         widthScale{1.0f};
     float         haloIntensity{1.0f};
     StyleOverride darkEdge{StyleOverride::Auto};
     StyleOverride halo{StyleOverride::Auto};
+    std::string   toggleKey{"F7"};
+    std::string   uiKey{"F8"};
 
     bool operator==(ClientStyleConfig const&) const = default;
 };
@@ -57,6 +82,35 @@ inline std::optional<StyleOverride> parseStyleOverride(std::string_view input) n
     return std::nullopt;
 }
 
+inline std::optional<int> parseClientHotkeyCode(std::string_view name) noexcept {
+    auto trimmed = trimAsciiWs(name);
+    if (trimmed.empty() || trimmed.size() > 8) return std::nullopt;
+    std::array<char, 8> upper{};
+    for (size_t i = 0; i < trimmed.size(); ++i) {
+        upper[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(trimmed[i])));
+    }
+    const std::string_view text(upper.data(), trimmed.size());
+    if (text == "NONE" || text == "OFF" || text == "UNBOUND") return 0;
+    if (text.size() == 1 && text[0] >= 'A' && text[0] <= 'Z') return static_cast<int>(text[0]);
+    if (text.size() >= 2 && text[0] == 'F') {
+        int        fn{};
+        auto [ptr, ec] = std::from_chars(text.data() + 1, text.data() + text.size(), fn);
+        if (ec == std::errc{} && ptr == text.data() + text.size() && fn >= 1 && fn <= 12) {
+            return 0x70 + (fn - 1); // Win32 VK_F1..VK_F12
+        }
+    }
+    return std::nullopt;
+}
+
+inline std::optional<std::string> normalizeClientHotkeyName(std::string_view name) {
+    const auto code = parseClientHotkeyCode(name);
+    if (!code) return std::nullopt;
+    if (*code == 0) return std::string("NONE");
+    if (*code >= 'A' && *code <= 'Z') return std::string(1, static_cast<char>(*code));
+    if (*code >= 0x70 && *code <= 0x7B) return "F" + std::to_string(*code - 0x70 + 1);
+    return std::nullopt;
+}
+
 inline ClientStyleConfig sanitizeClientStyle(ClientStyleConfig cfg) noexcept {
     cfg.version       = 1;
     cfg.widthScale    = std::isfinite(cfg.widthScale) ? std::clamp(cfg.widthScale, kMinWidthScale, kMaxWidthScale) : 1.0f;
@@ -69,6 +123,8 @@ inline ClientStyleConfig sanitizeClientStyle(ClientStyleConfig cfg) noexcept {
     if (cfg.halo != StyleOverride::Auto && cfg.halo != StyleOverride::Off && cfg.halo != StyleOverride::On) {
         cfg.halo = StyleOverride::Auto;
     }
+    cfg.toggleKey = normalizeClientHotkeyName(cfg.toggleKey).value_or("F7");
+    cfg.uiKey     = normalizeClientHotkeyName(cfg.uiKey).value_or("F8");
     return cfg;
 }
 
@@ -83,8 +139,8 @@ constexpr OutlineSettings applyClientStyleOverrides(
 }
 
 inline std::string serializeClientStyleJson(ClientStyleConfig const& input) {
-    const auto cfg        = sanitizeClientStyle(input);
-    auto       formatNum  = [](float value) {
+    const auto cfg       = sanitizeClientStyle(input);
+    auto       formatNum = [](float value) {
         std::array<char, 32> buf{};
         auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), value, std::chars_format::fixed, 3);
         if (ec != std::errc{}) return std::string("1.0");
@@ -94,10 +150,13 @@ inline std::string serializeClientStyleJson(ClientStyleConfig const& input) {
     };
     return std::string("{\n")
          + "  \"version\": 1,\n"
+         + "  \"enabled\": " + (cfg.enabled ? "true" : "false") + ",\n"
          + "  \"widthScale\": " + formatNum(cfg.widthScale) + ",\n"
          + "  \"haloIntensity\": " + formatNum(cfg.haloIntensity) + ",\n"
          + "  \"darkEdge\": \"" + styleOverrideName(cfg.darkEdge) + "\",\n"
-         + "  \"halo\": \"" + styleOverrideName(cfg.halo) + "\"\n"
+         + "  \"halo\": \"" + styleOverrideName(cfg.halo) + "\",\n"
+         + "  \"toggleKey\": \"" + cfg.toggleKey + "\",\n"
+         + "  \"uiKey\": \"" + cfg.uiKey + "\"\n"
          + "}\n";
 }
 
@@ -109,6 +168,20 @@ inline void skipJsonWs(std::string_view text, size_t& pos) noexcept {
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++pos;
         else break;
     }
+}
+
+inline bool parseJsonBool(std::string_view text, size_t& pos, bool& out) noexcept {
+    if (text.substr(pos).starts_with("true")) {
+        pos += 4;
+        out = true;
+        return true;
+    }
+    if (text.substr(pos).starts_with("false")) {
+        pos += 5;
+        out = false;
+        return true;
+    }
+    return false;
 }
 
 inline bool parseJsonString(std::string_view text, size_t& pos, std::string& out) {
@@ -285,7 +358,11 @@ inline bool parseClientStyleJson(std::string_view json, ClientStyleConfig& out) 
         ++pos;
         detail::skipJsonWs(json, pos);
 
-        if (key == "widthScale") {
+        if (key == "enabled") {
+            bool flag{};
+            if (!detail::parseJsonBool(json, pos, flag)) return false;
+            parsed.enabled = flag;
+        } else if (key == "widthScale") {
             double num{};
             if (!detail::parseJsonNumber(json, pos, num)) return false;
             parsed.widthScale = static_cast<float>(num);
@@ -299,6 +376,12 @@ inline bool parseClientStyleJson(std::string_view json, ClientStyleConfig& out) 
             if (!mode) return false;
             if (key == "darkEdge") parsed.darkEdge = *mode;
             else parsed.halo = *mode;
+        } else if (key == "toggleKey" || key == "uiKey") {
+            if (!detail::parseJsonString(json, pos, strVal)) return false;
+            const auto normKey = normalizeClientHotkeyName(strVal);
+            if (!normKey) return false;
+            if (key == "toggleKey") parsed.toggleKey = *normKey;
+            else parsed.uiKey = *normKey;
         } else if (key == "version") {
             double num{};
             if (!detail::parseJsonNumber(json, pos, num)) return false;

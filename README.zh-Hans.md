@@ -36,11 +36,12 @@
 ## 核心特性
 
 - **每玩家独立视觉隔离**：玩家 A 所见的实体高亮与颜色完全独立，不影响玩家 B 或其他观察者视角。
-- **实体标签自动发光规则（`/glow rule`）**：按实体 Tag 自动套用高亮规则，支持按指定玩家或全局生效，规则与高亮状态持久化至 SQLite（Schema v3）。
+- **定时轮廓与到期前 2 秒呼吸渐变脉冲（`duration`）**：支持为高亮指定持续秒数并持久化至 SQLite（Schema v4），服务端自动调度到期清理；到期前 2 秒由客户端着色器通过每观察者调色板 Alpha（HLSL bits `25..31`）零额外网络包平滑衰减闪烁。
+- **泛化自动发光规则引擎（`/glow rule`）**：除实体 Tag 外，新增按**实体类型**（如 `minecraft:skeleton`）、**最大距离**（`range` 方块）及**血量百分比上限**（`hp`）组合匹配，支持按指定玩家或全局生效（优先级：显式标记 > 玩家规则 > 全局规则 > 规则具体度降序 > `ruleKey` 字典序）。
 - **RenderDragon D3D12 `1×` 离屏遮罩 + `8×8` 分块合成管线**：独立离屏渲染避免污染方块或 UI；默认支持同时 `32` 目标（最高可配置 `254`）；精确裁决交叠实体的前后归属与隔墙透视，完整适配 `Warden`、`AreaEffectCloud` 原生粒子网格、`Lightning` 与 `OminousItemSpawner` 展示掉落物。
-- **客户端本地持久化扩展样式（`/glowstyle`）**：无需 OP 权限，支持本地覆盖 `darkEdge` / `halo`、调节轮廓宽度倍率（`0.5..2.0`，宽幅模式自动切换循环扩大卷积着色器）与光晕强度（`0.0..2.0`），并原子保存至 `mods/Glow/config/client_style.json`。
-- **热重连与区块重载稳态同步**：SQLite 事务存储与有序增量包协议确保客户端重连、跨距离区块卸载/重载后轮廓一致恢复。
-- **版本化公共 C API（`glowGetApiV1`）**：提供纯 C ABI 接口 [`include/glow/api_v1.h`](include/glow/api_v1.h)，方便其他原生 LeviLamina 模组联动调用。
+- **客户端开关、快捷键与图形化设置面板（`/glowstyle`、`F7`/`F8`）**：无需 OP 权限，支持本地一键开关轮廓（默认 `F7` 并显示 HUD Actionbar 反馈）、自定义快捷键、轮廓宽度倍率（`0.5..2.0`，宽幅自动切换卷积着色器）、光晕强度（`0.0..2.0`）及暗边/光晕覆盖，也可通过 `/glowstyle ui` 或 `F8` 打开原生 **Glow Client Settings**（`CustomForm`）图形面板，所有设置原子保存至 `mods/Glow/config/client_style.json`（单机与装有 Glow 的 BDS 多人服均可用）。
+- **热重连与区块重载稳态同步**：SQLite 事务存储（Schema v4，支持从 v2/v3 自动无损迁移）与有序增量包协议确保客户端重连、跨距离区块卸载/重载后轮廓与定时剩余时间一致恢复。
+- **向后兼容的公共 C API（`glowGetApiV1`）**：在保持 `GLOW_API_V1_0_MIN_SIZE`（`64` B）前缀兼容的同时新增 `GLOW_API_V1_HAS_FIELD` 与 v1.2 接口（`set_mark_with_ttl`、`get_mark_info`、`request_set_mark_with_ttl`、`set_auto_rule`、`clear_auto_rule`），详见证 [`include/glow/api_v1.h`](include/glow/api_v1.h)。
 
 ---
 
@@ -48,12 +49,16 @@
 
 ### 服务端 / 房主命令（`/glow`，需要 `GameDirectors` / OP 权限）
 
-- **指定实体高亮与清除**：
-  - `/glow set <targets> <color> players <observers>`
-  - `/glow clear <targets> players <observers>`
-- **实体标签自动规则**（优先级：显式标记 > 玩家专属标签规则 > 全局标签规则；同一实体命中多个标签时按标签字典序最小者生效）：
-  - `/glow rule set <tag> <color> [players <observers>]`
-  - `/glow rule clear <tag> [players <observers>]`
+- **指定实体高亮与定时清除**：
+  - `/glow set <targets> <color> [players <observers>] [duration <seconds>]`
+  - `/glow clear <targets> [players <observers>]`
+- **自动发光规则**（优先级：显式标记 > 玩家专属规则 > 全局规则 > 规则具体度降序 > `ruleKey` 字典序）：
+  - `/glow rule set <tag_or_expr> <color> [players <observers>]` *（支持 Tag 名或组合表达式如 `type=skeleton,range=12,hp<=50`）*
+  - `/glow rule type <entity_type> <color> [range <blocks>] [hp <max_hp>] [players <observers>]`
+  - `/glow rule tag <tag> <color> [range <blocks>] [hp <max_hp>] [players <observers>]`
+  - `/glow rule clear <tag_or_rule_key> [players <observers>]`
+  - `/glow rule clear_type <entity_type> [players <observers>]`
+  - `/glow rule clear_all [players <observers>]`
   - `/glow rule list`
 - **全局渲染配置**：
   - `/glow config darkEdge on|off` *（默认：`on`）*
@@ -64,17 +69,21 @@
 - 6 位十六进制 RGB：带引号 `"#RRGGBB"`、`0xRRGGBB` / `0XRRGGBB` 或裸写 `RRGGBB`
 - 30 种大小写不敏感颜色名称：`aqua`, `black`, `blue`, `brown`, `cyan`, `dark_aqua`, `dark_blue`, `dark_gray`, `dark_green`, `dark_grey`, `dark_purple`, `dark_red`, `gold`, `gray`, `green`, `grey`, `light_purple`, `lime`, `magenta`, `maroon`, `navy`, `olive`, `orange`, `pink`, `purple`, `red`, `silver`, `teal`, `white`, `yellow`
 
-### 客户端本地命令（`/glowstyle`，权限 `Any`）
+### 客户端本地命令、快捷键与图形面板（`/glowstyle`，权限 `Any`）
 
 配置保存于 `mods/Glow/config/client_style.json`：
 
-- `/glowstyle` 或 `/glowstyle show` —— 查看当前本地样式配置
+- `/glowstyle` 或 `/glowstyle show` —— 查看当前本地样式与快捷键配置
+- `/glowstyle on|off|toggle` —— 本地快速开启、关闭或切换所有轮廓显示 *（默认：`on`）*
+- `/glowstyle ui` —— 打开 **Glow Client Settings** 原生图形设置面板（单机与 BDS 联机均可用）
+- `/glowstyle key <name|none>` —— 修改轮廓开关快捷键 *（默认：`F7`）*
+- `/glowstyle ui_key <name|none>` —— 修改设置面板快捷键 *（默认：`F8`）*
 - `/glowstyle width <0.5..2.0>` —— 调整描边宽度倍率 *（默认：`1.0`）*
 - `/glowstyle halo_intensity <0.0..2.0>` —— 调整外发光强度倍率 *（默认：`1.0`）*
 - `/glowstyle dark_edge <auto|on|off>` —— 跟随世界配置（`auto`）或本地强制开关暗边
 - `/glowstyle halo <auto|on|off>` —— 跟随世界配置（`auto`）或本地强制开关光晕
 - `/glowstyle reload` —— 从磁盘重新加载 `client_style.json`
-- `/glowstyle reset` —— 重置本地样式为默认值
+- `/glowstyle reset` —— 重置本地样式、开关与快捷键为默认值
 
 ---
 
@@ -90,7 +99,7 @@ GlowApiV1 const* api = NULL;
 if (HMODULE dll = GetModuleHandleW(L"Glow.dll")) {
     auto* getApi = (GlowApiV1 const* (*)(void))GetProcAddress(dll, "glowGetApiV1");
     GlowApiV1 const* candidate = getApi ? getApi() : NULL;
-    if (candidate && candidate->version == 1 && candidate->size >= sizeof(GlowApiV1)) {
+    if (candidate && candidate->version == 1 && candidate->size >= GLOW_API_V1_0_MIN_SIZE) {
         api = candidate;
     }
 }
@@ -100,24 +109,28 @@ if (api && api->get_context(&ctx) == GLOW_OK && (ctx.capabilities & GLOW_CAP_LOC
     GlowPlayerKeyV1 viewer = {viewerUuidA, viewerUuidB};
     GlowTargetKeyV1 target = {GLOW_TARGET_ACTOR, 0, (uint64_t)actorUniqueRawId, 0};
     GlowRgbV1       gold   = {255, 170, 0};
-    api->set_mark(viewer, target, gold);
+    if (GLOW_API_V1_HAS_FIELD(api, set_mark_with_ttl)) {
+        api->set_mark_with_ttl(viewer, target, gold, 5000); /* 持续 5 秒；0 表示永久 */
+    } else {
+        api->set_mark(viewer, target, gold);
+    }
 }
 ```
 
-- 在权威端（`GLOW_ROLE_AUTHORITY`，如 BDS 或单机房主）于游戏主线程直接同步调用 `set_mark` / `clear_mark` / `get_mark`。
-- 在远程客户端（`GLOW_ROLE_REMOTE`）等待 `ctx.sync == GLOW_SYNC_READY` 后，通过 `request_set_mark` / `request_clear_mark` 搭配 `poll_result` 发起异步权限请求。
+- 在权威端（`GLOW_ROLE_AUTHORITY`，如 BDS 或单机房主）于游戏主线程直接同步调用 `set_mark`、`set_mark_with_ttl`、`clear_mark`、`get_mark`、`get_mark_info`、`set_auto_rule` 与 `clear_auto_rule`。
+- 在远程客户端（`GLOW_ROLE_REMOTE`）等待 `ctx.sync == GLOW_SYNC_READY` 后，通过 `request_set_mark`、`request_set_mark_with_ttl`、`request_clear_mark` 搭配 `poll_result` 发起异步权限请求。
 
 ---
 
 ## 架构与目录结构
 
 ```text
-include/glow/api_v1.h            版本化公共 C API (glowGetApiV1 / GlowApiV1)
-src/core/                        纯 C++20 领域逻辑（颜色解析、最近 N 选择、同步编解码、客户端样式模型）
-src/host/                        SQLite v3 持久化存储（marks + tag_rules）、RemovalJournal、命令与同步服务
+include/glow/api_v1.h            版本化公共 C API (glowGetApiV1 / GlowApiV1 v1.0 与 v1.2+ 扩展)
+src/core/                        纯 C++20 领域逻辑（颜色解析、最近 N 选择、过期脉冲 Alpha、自动规则、同步编解码、客户端样式）
+src/host/                        SQLite v4 持久化存储（marks + auto_rules）、RemovalJournal、命令、CustomForm 面板与同步服务
 src/mod/                         LeviLamina 模组生命周期入口、C API 导出与内存分配器
 src-server/                      仅服务端运行模块
-src-client/                      客户端运行时、/glowstyle 配置存储、RenderDragon D3D12 钩子与 1× 轮廓管线
+src-client/                      客户端运行时、/glowstyle 存储与 KeyInputEvent 监听、RenderDragon D3D12 钩子与 1× 轮廓管线
 src-client/render/shaders/       6 个 HLSL 源码文件编译为 GlowShaderBytes.inc 中的 13 个 SM 6.0 DXIL 着色器
 tools/compile_shaders.ps1        Windows SDK dxc.exe 着色器编译脚本
 tools/package.ps1                确定性客户端 / 服务端 ZIP 打包脚本
@@ -169,11 +182,13 @@ clang-cl /nologo /std:c++20 /O2 /W4 /WX /wd4100 /EHsc /Iinclude /Isrc /Isrc-clie
 
 | 验证维度 | 状态 | 实测证据与说明 |
 | --- | --- | --- |
-| **v1.1.0 双端构建与离线测试** | 已通过 | 使用 `xmake` + `clang-cl`（C++20，`LeviLamina 26.60.8` SDK）构建并打包 `Glow-26.60-server-win-x64.zip`（`158,678` B）与 `Glow-26.60-client-win-x64.zip`（`494,736` B）；验证导出 `glowGetApiV1`、`/PDBALTPATH:Glow.pdb` 与零本地绝对路径残留；13 个 DXIL 着色器零 `-WX` 警告编译；`test_core_storage_sync.cpp`（颜色解析、SQLite v2→v3 迁移、`tag_rules`、`ClientStyleConfig` JSON、Journal 恢复、同步编解码）与 `test_d3d12_mask.cpp`（**WARP** 及硬件 GPU，含 `widthScale` `0.5`/`2.0` 宽幅及 `haloIntensity` `0.0`/`1.0`/`2.0`）全部通过。 |
-| **LeviLamina `26.60.14` 实机联调** | 已通过（`v1.1.0`，BDS `1.26.60.06` ↔ Client `1.26.60.05`） | 实测双端加载（`Glow: individual actor render hooks 0 0 held item 0`、`Glow registered client command /glowstyle`、`Glow received initial observer snapshot`）、`/glow rule set glow_boss ff33cc` 实体标签自动描边（`diff=2929`, `magenta=1085`）、`/glowstyle width 2.0`、`halo on`、`halo_intensity 1.8`、`dark_edge on` 扩展宽幅光晕渲染（`diff=20805`, `magenta=2049`）与 `client_style.json` 原子持久化、`/glowstyle reset` + `reload` 恢复、清理标签/规则恢复无描边（`magenta=0`）以及 BDS 正常 `stop` 退出（`ExitCode 0`）。 |
+| **v1.2.0 双端构建与离线测试** | 已通过 | 使用 `xmake` + `clang-cl`（C++20，`LeviLamina 26.60.8` SDK）构建并打包 `Glow-26.60-server-win-x64.zip`（`287,876` B）与 `Glow-26.60-client-win-x64.zip`（`593,373` B）；验证导出 `glowGetApiV1`、`/PDBALTPATH:Glow.pdb` 与零本地绝对路径残留；13 个 DXIL 着色器零 `-WX` 警告编译；`test_core_storage_sync.cpp`（定时 TTL、SQLite v2/v3→v4 迁移、泛化 `auto_rules`、v1.2 `GlowApiV1`、`ClientStyleConfig` 开关与快捷键 JSON、Journal 恢复、同步编解码）与 `test_d3d12_mask.cpp`（**WARP** 及硬件 GPU，含每观察者调色板 Alpha 衰减、`widthScale` `0.5`/`2.0` 宽幅及 `haloIntensity` `0.0`/`1.0`/`2.0`）全部通过。 |
+| **LeviLamina `26.60.14` 实机联调（`v1.2.0`）** | 已通过（`v1.2.0`，BDS `1.26.60.06` ↔ Client `1.26.60.05`） | 实测双端加载、定时高亮（`duration 7`：激活态 `diff=3043, magenta=1108`，到期前 2 秒呼吸衰减，自动过期清零 `magenta=0`）、泛化规则（`type=minecraft:skeleton,range=12` 5 米内 `mint=1020` / 18 米外 `mint=0`；`type=minecraft:skeleton,hp<=50` 满血 `red=0` / 受伤后 `red=1058`）、`/glowstyle off` 本地隐藏（`magenta=0`）、`/glowstyle key G` + 物理按键触发恢复（`magenta=1141`）、`/glowstyle ui` 与 `F8` 热键唤起原生 **Glow Client Settings** 图形面板（正常显示 `Outline Width Scale (percent) : 100` 与 `Halo Intensity (percent) : 100`），以及 BDS 正常 `stop` 退出（`ExitCode 0`）。 |
+| **v1.1.0 双端构建与离线测试** | 已通过 | 使用 `xmake` + `clang-cl`（C++20，`LeviLamina 26.60.8` SDK）构建并打包 `Glow-26.60-server-win-x64.zip`（`156,611` B CI）与 `Glow-26.60-client-win-x64.zip`（`487,909` B CI）；验证导出 `glowGetApiV1`、`/PDBALTPATH:Glow.pdb` 与零本地绝对路径残留；13 个 DXIL 着色器零 `-WX` 警告编译；`test_core_storage_sync.cpp`（颜色解析、SQLite v2→v3 迁移、`tag_rules`、`ClientStyleConfig` JSON、Journal 恢复、同步编解码）与 `test_d3d12_mask.cpp`（**WARP** 及硬件 GPU，含 `widthScale` `0.5`/`2.0` 宽幅及 `haloIntensity` `0.0`/`1.0`/`2.0`）全部通过。 |
+| **LeviLamina `26.60.14` 实机联调（`v1.1.0`）** | 已通过（`v1.1.0`，BDS `1.26.60.06` ↔ Client `1.26.60.05`） | 实测双端加载（`Glow: individual actor render hooks 0 0 held item 0`、`Glow registered client command /glowstyle`、`Glow received initial observer snapshot`）、`/glow rule set glow_boss ff33cc` 实体标签自动描边（`diff=2929`, `magenta=1085`）、`/glowstyle width 2.0`、`halo on`、`halo_intensity 1.8`、`dark_edge on` 扩展宽幅光晕渲染（`diff=20805`, `magenta=2049`）与 `client_style.json` 原子持久化、`/glowstyle reset` + `reload` 恢复、清理标签/规则恢复无描边（`magenta=0`）以及 BDS 正常 `stop` 退出（`ExitCode 0`）。 |
 | **对应端联机、热重连与公共 C API** | 已通过（`v1.0.0`，BDS `1.26.60.06` ↔ Client `1.26.60.05`） | 实测入服快照同步（`Glow observer synchronization started` / `Glow received initial observer snapshot`）、退服热重连恢复（`Client snapshot log count=2`）、BDS 正常 `stop` 退出（`ExitCode 0`）；`tests/api_probe/` 实测 `GLOW_ROLE_AUTHORITY` 同步读写（`LOCAL_PASS`）及 `GLOW_ROLE_REMOTE` 跨观察者隔离（`wrongViewerDenied: true`、`REMOTE_OP_PASS`、取消 OP 后返回 `GLOW_DENIED (7)`）。 |
 | **游戏内实机渲染与特殊实体** | 已通过（`v1.0.0`，`1280×720`） | 实测单机全用例（`01`–`18`：多色轮廓、遮挡、选择性清除、`darkEdge`/`halo` 四模式、隔墙逐像素零污染 `maxDelta=0`、盔甲手持去重、半透明史莱姆/隐身、第一人称自剔除与第三人称披风、32 目标上限、SQLite 重载、`GlowPoseCheck` 自定义模型），联机十六进制色与远距区块重载（`mp_01`–`mp_08`），以及 `Warden`、`AreaEffectCloud`、`Lightning`、`OminousItemSpawner`（`sp_01`–`sp_13`；效果截图见 `docs/showcase/`）。 |
-| **性能表现（`2560×1440` 精美画质 + GPU 硬件耗时）** | 已实测（`v1.0.0` 实机 + `v1.1.0` 离线 GPU） | **实机 `2560×1440` 精美画质（`v1.0.0`，32 骷髅，8× 场景 MSAA / `1×` 轮廓遮罩，`PresentMon` 15 秒采样）**：`off`（基线，`n=4`）**`311.67 FPS`**（`3.213 ms`, P95 `4.265 ms`, `GPUBusy 1.827 ms`）；`line`（`n=2`）**`250.95 FPS`**（`+0.830 ms`）；`darkEdge`（`n=2`）**`243.57 FPS`**（`+0.923 ms`）；`halo`（`n=2`）**`230.79 FPS`**（`+1.218 ms`）；`darkEdge + halo`（`n=2`）**`245.22 FPS`**（`+0.869 ms`）。<br>**离线 `2560×1440` GPU Timestamp 实测（`v1.1.0`，NVIDIA GeForce RTX 4060 Laptop GPU，`test_d3d12_mask.cpp`）**：`1 target (darkEdge)` 中位数 **`0.059 ms`**（`0.0594 ms`），`32 targets (line)` **`0.082 ms`**，`32 targets (darkEdge)` **`0.083 ms`**，`32 targets (halo)` **`0.097 ms`**，`32 targets (darkEdge + halo)` **`0.097 ms`**。 |
+| **性能表现（`2560×1440` 精美画质 + GPU 硬件耗时）** | 已实测（`v1.0.0` 实机 + `v1.1.0`/`v1.2.0` 离线 GPU） | **实机 `2560×1440` 精美画质（`v1.0.0`，32 骷髅，8× 场景 MSAA / `1×` 轮廓遮罩，`PresentMon` 15 秒采样）**：`off`（基线，`n=4`）**`311.67 FPS`**（`3.213 ms`, P95 `4.265 ms`, `GPUBusy 1.827 ms`）；`line`（`n=2`）**`250.95 FPS`**（`+0.830 ms`）；`darkEdge`（`n=2`）**`243.57 FPS`**（`+0.923 ms`）；`halo`（`n=2`）**`230.79 FPS`**（`+1.218 ms`）；`darkEdge + halo`（`n=2`）**`245.22 FPS`**（`+0.869 ms`）。<br>**离线 `2560×1440` GPU Timestamp 实测（`v1.1.0`，RTX 4060 Laptop GPU，`test_d3d12_mask.cpp`）**：`1 target (darkEdge)` **`0.059 ms`**，`32 targets (line)` **`0.082 ms`**，`32 targets (darkEdge)` **`0.083 ms`**，`32 targets (halo)` **`0.097 ms`**，`32 targets (darkEdge + halo)` **`0.097 ms`**。<br>**离线 `2560×1440` GPU Timestamp 实测（`v1.2.0`，NVIDIA GeForce RTX 4060 Laptop GPU，`test_d3d12_mask.cpp`）**：`1 target (darkEdge)` 中位数 **`0.05632 ms`**（`0.056 ms`），`32 targets (line)` **`0.077824 ms`**（`0.078 ms`），`32 targets (darkEdge)` **`0.073728 ms`**（`0.074 ms`），`32 targets (halo)` **`0.084992 ms`**（`0.085 ms`），`32 targets (darkEdge + halo)` **`0.084992 ms`**（`0.085 ms`）。 |
 
 ---
 

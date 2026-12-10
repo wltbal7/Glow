@@ -20,11 +20,12 @@ using Microsoft::WRL::ComPtr;
 using Color = std::array<float, 4>;
 
 struct SelectedActor {
-    uint64_t                runtimeId{};
-    uint16_t                colorIndex{};
-    Color                   color{};
-    std::deque<ModelMatrix> matrices;
-    ModelCoverage           coverage{};
+    uint64_t                                      runtimeId{};
+    uint16_t                                      colorIndex{};
+    Color                                         color{};
+    std::deque<ModelMatrix>                       matrices;
+    ModelCoverage                                 coverage{};
+    std::optional<std::chrono::steady_clock::time_point> localExpiresAt;
 };
 
 std::mutex                              gMatrixMutex;
@@ -112,6 +113,9 @@ void commitFrameSelection(
         if (it->second.coverage != mark.coverage) {
             it->second.coverage = mark.coverage;
             changed             = true;
+        }
+        if (it->second.localExpiresAt != mark.localExpiresAt) {
+            it->second.localExpiresAt = mark.localExpiresAt;
         }
         Color targetColor = styleColor(it->second.colorIndex);
         if (mark.rgb) {
@@ -344,38 +348,55 @@ void compositeFrameLocked(
 
     size_t composites = 0;
     if (outline.clearForDrawing) {
-        std::array<UINT, 256> palette{};
-        for (size_t index = 0; index < outline.owners.size(); ++index) {
-            if (!outline.owners[index]) continue;
-            const auto actor = gSelectedActors.find(*outline.owners[index]);
-            if (actor == gSelectedActors.end() || actor->second.colorIndex != index) continue;
-            const auto& color = actor->second.color;
-            palette[index]    = 0x01000000u | (UINT(std::lround(color[0] * 255.0f)) << 16)
-                              | (UINT(std::lround(color[1] * 255.0f)) << 8) | UINT(std::lround(color[2] * 255.0f));
-            ++composites;
-        }
-        if (composites != 0) {
-            device->CreateRenderTargetView(&destination, nullptr, target);
-            if (destinationState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
-                transitionSceneTarget(list, destination, destinationState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const auto localStyle = client::currentClientStyle();
+        if (localStyle.enabled) {
+            const auto              nowSteady = std::chrono::steady_clock::now();
+            std::array<UINT, 256> palette{};
+            for (size_t index = 0; index < outline.owners.size(); ++index) {
+                if (!outline.owners[index]) continue;
+                const auto actor = gSelectedActors.find(*outline.owners[index]);
+                if (actor == gSelectedActors.end() || actor->second.colorIndex != index) continue;
+                float alphaScale = 1.0f;
+                if (actor->second.localExpiresAt) {
+                    const auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           *actor->second.localExpiresAt - nowSteady
+                    ).count();
+                    if (remMs <= 0) continue;
+                    alphaScale = core::computeExpiryPulseAlpha(remMs);
+                }
+                const auto& color = actor->second.color;
+                const auto  entry = core::packPaletteEntry(
+                    static_cast<uint8_t>(std::lround(color[0] * 255.0f)),
+                    static_cast<uint8_t>(std::lround(color[1] * 255.0f)),
+                    static_cast<uint8_t>(std::lround(color[2] * 255.0f)),
+                    alphaScale
+                );
+                if (entry == 0u) continue;
+                palette[index] = entry;
+                ++composites;
             }
-            const auto localStyle = client::currentClientStyle();
-            const auto effective  = core::applyClientStyleOverrides(gLiveSettings, localStyle);
-            outline.mask.composite(
-                list,
-                target,
-                palette,
-                outline.reverseDepth,
-                effective.darkEdge,
-                effective.halo,
-                outline.widthProjection.value_or(std::array{1.0f, 0.0f}),
-                localStyle.widthScale,
-                localStyle.haloIntensity
-            );
-            if (destinationState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
-                transitionSceneTarget(list, destination, D3D12_RESOURCE_STATE_RENDER_TARGET, destinationState);
+            if (composites != 0) {
+                device->CreateRenderTargetView(&destination, nullptr, target);
+                if (destinationState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+                    transitionSceneTarget(list, destination, destinationState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                }
+                const auto effective = core::applyClientStyleOverrides(gLiveSettings, localStyle);
+                outline.mask.composite(
+                    list,
+                    target,
+                    palette,
+                    outline.reverseDepth,
+                    effective.darkEdge,
+                    effective.halo,
+                    outline.widthProjection.value_or(std::array{1.0f, 0.0f}),
+                    localStyle.widthScale,
+                    localStyle.haloIntensity
+                );
+                if (destinationState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+                    transitionSceneTarget(list, destination, D3D12_RESOURCE_STATE_RENDER_TARGET, destinationState);
+                }
+                outline.clearForDrawing = false;
             }
-            outline.clearForDrawing = false;
         }
     }
 

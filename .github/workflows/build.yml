@@ -116,6 +116,13 @@ jobs:
             throw "Embedded local path detected in ${dll}: $($asciiHits + $utf16Hits -join ', ')"
           }
 
+          $zipItem = Get-Item -LiteralPath $zipPath
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+          $dllItem = Get-Item -LiteralPath $dll
+          $dllHash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash
+          Write-Output "Artifact $zipPath size=$($zipItem.Length) B sha256=$zipHash"
+          Write-Output "Artifact $dll size=$($dllItem.Length) B sha256=$dllHash"
+
           New-Item -ItemType Directory -Path "release-out/${{ matrix.target_type }}/Glow" -Force | Out-Null
           Copy-Item -LiteralPath $zipPath -Destination "release-out/"
           Copy-Item -LiteralPath $dll -Destination "release-out/${{ matrix.target_type }}/Glow/Glow.dll"

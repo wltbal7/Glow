@@ -2,6 +2,7 @@
 
 #include "core/ColorParser.h"
 #include "host/MarkStorage.h"
+#include "host/StyleUiForm.h"
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/command/Optional.h"
@@ -13,6 +14,7 @@
 #include "ll/api/event/world/ServerLevelTickEvent.h"
 #include "ll/api/memory/Hook.h"
 #include "mc/common/Globals.h"
+#include "mc/deps/core/math/Vec3.h"
 #include "mc/legacy/ActorRuntimeID.h"
 #include "mc/platform/UUID.h"
 #include "mc/server/commands/CommandOrigin.h"
@@ -28,6 +30,7 @@
 
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -38,6 +41,7 @@
 namespace glow::host {
 
 enum class ObserverKeyword { players };
+enum class DurationKeyword { duration };
 
 struct ClearSelection {
     CommandSelector<Actor>                         targets;
@@ -60,6 +64,8 @@ struct SetSelection {
     std::string                                    color;
     ll::command::Optional<ObserverKeyword>         players;
     ll::command::Optional<CommandSelector<Player>> viewers;
+    ll::command::Optional<DurationKeyword>         duration;
+    ll::command::Optional<float>                   seconds;
 };
 
 struct SetRuleSelection {
@@ -75,15 +81,83 @@ struct ClearRuleSelection {
     ll::command::Optional<CommandSelector<Player>> viewers;
 };
 
+struct TypeRuleSelection {
+    std::string                                    entity_type;
+    std::string                                    color;
+    ll::command::Optional<ObserverKeyword>         players;
+    ll::command::Optional<CommandSelector<Player>> viewers;
+};
+
+struct TypeRuleRangeSelection {
+    std::string                                    entity_type;
+    std::string                                    color;
+    float                                          blocks{};
+    ll::command::Optional<ObserverKeyword>         players;
+    ll::command::Optional<CommandSelector<Player>> viewers;
+};
+
+struct TypeRuleHpSelection {
+    std::string                                    entity_type;
+    std::string                                    color;
+    int                                            max_hp{};
+    ll::command::Optional<ObserverKeyword>         players;
+    ll::command::Optional<CommandSelector<Player>> viewers;
+};
+
+struct TypeRuleRangeHpSelection {
+    std::string                                    entity_type;
+    std::string                                    color;
+    float                                          blocks{};
+    int                                            max_hp{};
+    ll::command::Optional<ObserverKeyword>         players;
+    ll::command::Optional<CommandSelector<Player>> viewers;
+};
+
+struct TagRuleRangeSelection {
+    std::string                                    tag;
+    std::string                                    color;
+    float                                          blocks{};
+    ll::command::Optional<ObserverKeyword>         players;
+    ll::command::Optional<CommandSelector<Player>> viewers;
+};
+
+struct TagRuleHpSelection {
+    std::string                                    tag;
+    std::string                                    color;
+    int                                            max_hp{};
+    ll::command::Optional<ObserverKeyword>         players;
+    ll::command::Optional<CommandSelector<Player>> viewers;
+};
+
+struct TagRuleRangeHpSelection {
+    std::string                                    tag;
+    std::string                                    color;
+    float                                          blocks{};
+    int                                            max_hp{};
+    ll::command::Optional<ObserverKeyword>         players;
+    ll::command::Optional<CommandSelector<Player>> viewers;
+};
+
+struct ClearTypeRuleSelection {
+    std::string                                    entity_type;
+    ll::command::Optional<ObserverKeyword>         players;
+    ll::command::Optional<CommandSelector<Player>> viewers;
+};
+
+struct ClearAllRulesSelection {
+    ll::command::Optional<ObserverKeyword>         players;
+    ll::command::Optional<CommandSelector<Player>> viewers;
+};
+
 struct ListRuleSelection {};
 
 namespace {
 
-std::mutex               worldMutex;
-MarkStorage              storage;
-Level const*             worldLevel{};
-std::thread::id          worldThread;
-std::atomic<uint64_t>    cachedRevision{0};
+std::mutex            worldMutex;
+MarkStorage           storage;
+Level const*          worldLevel{};
+std::thread::id       worldThread;
+std::atomic<uint64_t> cachedRevision{0};
 
 ll::event::ListenerPtr tickListener;
 ll::event::ListenerPtr commandListener;
@@ -96,9 +170,7 @@ void logStorage(bool isError, std::string_view message) {
     else Glow::getInstance().getSelf().getLogger().warn("{}", message);
 }
 
-void syncRevisionLocked() {
-    cachedRevision.store(storage.revision(), std::memory_order_release);
-}
+void syncRevisionLocked() { cachedRevision.store(storage.revision(), std::memory_order_release); }
 
 bool openWorldLocked(Level& level) {
     auto const& raw = static_cast<std::string const&>(level.getLevelStorage().getFullPath());
@@ -121,6 +193,7 @@ bool openWorld(Level& level) {
 }
 
 void closeWorld() {
+    clearStyleUiForms();
     std::lock_guard lock(worldMutex);
     storage.close(logStorage);
     worldLevel  = nullptr;
@@ -128,26 +201,31 @@ void closeWorld() {
     syncRevisionLocked();
 }
 
-uint32_t mutate(std::span<core::MarkKey const> rows, std::optional<GlowRgbV1> color, size_t* changed = nullptr) {
-    if (!std::ranges::all_of(rows, core::isValidMarkKey)) return GLOW_INVALID_ARGUMENT;
+uint32_t mutate(
+    std::span<core::MarkKey const> rows,
+    std::optional<GlowRgbV1>       color,
+    size_t*                        changed     = nullptr,
+    int64_t                        expiresAtMs = 0
+) {
+    if (expiresAtMs < 0 || !std::ranges::all_of(rows, core::isValidMarkKey)) return GLOW_INVALID_ARGUMENT;
     std::lock_guard lock(worldMutex);
     if (!storage.isOpen()) return worldLevel ? GLOW_STORAGE_ERROR : GLOW_NO_WORLD;
     if (worldThread != std::this_thread::get_id()) return GLOW_WRONG_THREAD;
-    const auto status = storage.mutateMarks(rows, color, changed);
+    const auto status = storage.mutateMarks(rows, color, changed, expiresAtMs);
     syncRevisionLocked();
     return status;
 }
 
-uint32_t mutateTagRules(
-    std::span<core::TagRuleKey const> rows,
-    std::optional<GlowRgbV1>          color,
-    size_t*                           changed = nullptr
+uint32_t mutateAutoRules(
+    std::span<core::AutoRuleKey const> rows,
+    std::optional<GlowRgbV1>           color,
+    size_t*                            changed = nullptr
 ) {
-    if (!std::ranges::all_of(rows, core::isValidTagRuleKey)) return GLOW_INVALID_ARGUMENT;
+    if (!std::ranges::all_of(rows, core::isValidAutoRuleKey)) return GLOW_INVALID_ARGUMENT;
     std::lock_guard lock(worldMutex);
     if (!storage.isOpen()) return worldLevel ? GLOW_STORAGE_ERROR : GLOW_NO_WORLD;
     if (worldThread != std::this_thread::get_id()) return GLOW_WRONG_THREAD;
-    const auto status = storage.mutateTagRules(rows, color, changed);
+    const auto status = storage.mutateAutoRules(rows, color, changed);
     syncRevisionLocked();
     return status;
 }
@@ -227,7 +305,8 @@ void applySelection(
     CommandOrigin const&     origin,
     CommandOutput&           output,
     Params const&            params,
-    std::optional<GlowRgbV1> color
+    std::optional<GlowRgbV1> color,
+    uint64_t                 durationMs = 0
 ) {
     auto targetSelector = params.targets;
     auto viewerSelector = *params.viewers;
@@ -258,19 +337,28 @@ void applySelection(
         }
     }
 
-    size_t     changed{};
-    const auto status = mutate(rows, color, &changed);
+    const int64_t expiresAtMs = durationMs > 0 ? core::nowEpochMs() + static_cast<int64_t>(durationMs) : 0;
+    size_t        changed{};
+    const auto    status = mutate(rows, color, &changed, expiresAtMs);
     if (status != GLOW_OK) {
         output.error(fmt::format("Glow mark update failed ({}).", status));
         return;
     }
 
-    auto message = fmt::format(
-        "Glow updated {} records for {} target(s) and {} observer(s).",
-        changed,
-        targets.size(),
-        viewers.size()
-    );
+    auto message = durationMs > 0
+                     ? fmt::format(
+                           "Glow updated {} timed record(s) ({:.2f}s) for {} target(s) and {} observer(s).",
+                           changed,
+                           static_cast<double>(durationMs) / 1000.0,
+                           targets.size(),
+                           viewers.size()
+                       )
+                     : fmt::format(
+                           "Glow updated {} records for {} target(s) and {} observer(s).",
+                           changed,
+                           targets.size(),
+                           viewers.size()
+                       );
     if (color) {
         bool ghost   = false;
         bool iceBall = false;
@@ -293,11 +381,11 @@ void applySelection(
 
 template <class Value>
 void updateSetting(
-    CommandOrigin const&         origin,
-    CommandOutput&               output,
-    std::string_view             name,
+    CommandOrigin const&          origin,
+    CommandOutput&                output,
+    std::string_view              name,
     Value core::OutlineSettings::* field,
-    Value                        value
+    Value                         value
 ) {
     auto* level = origin.getLevel();
     if (!level || !openWorld(*level)) {
@@ -326,90 +414,169 @@ void updateSetting(
 }
 
 constexpr std::string_view setUsage =
-    "Usage: /glow set <targets> <color> players <observers> (quote \"#RRGGBB\", or use 0xRRGGBB / RRGGBB)";
+    "Usage: /glow set <targets> <color> players <observers> [duration <seconds>] "
+    "(quote \"#RRGGBB\", or use 0xRRGGBB / RRGGBB)";
 constexpr std::string_view clearUsage = "Usage: /glow clear <targets> players <observers>";
 constexpr std::string_view ruleUsage =
-    "Usage: /glow rule set <tag> <color> [players <observers>], "
-    "/glow rule clear <tag> [players <observers>], or /glow rule list";
+    "Usage: /glow rule set <tag|expr> <color> [players <observers>], "
+    "/glow rule type <entity_type> <color> [range <blocks>] [hp <max_pct>] [players <observers>], "
+    "/glow rule tag <tag> <color> [range <blocks>] [hp <max_pct>] [players <observers>], "
+    "/glow rule clear <tag|expr> [players <observers>], /glow rule clear_type <entity_type> [players <observers>], "
+    "/glow rule clear_all [players <observers>], or /glow rule list";
 
-template <class Params>
-void applyRuleSelection(
-    CommandOrigin const&     origin,
-    CommandOutput&           output,
-    Params const&            params,
-    std::optional<GlowRgbV1> color
+std::optional<std::vector<GlowPlayerKeyV1>> resolveRuleViewers(
+    CommandOrigin const&                           origin,
+    CommandOutput&                                 output,
+    ll::command::Optional<ObserverKeyword> const&  players,
+    ll::command::Optional<CommandSelector<Player>> const& viewersOpt
 ) {
-    if (!core::isValidTagName(params.tag)) {
-        output.error("Glow tag name must be 1..128 non-control characters without leading or trailing spaces.");
-        return;
-    }
-    if (params.players.has_value() != params.viewers.has_value()) {
+    if (players.has_value() != viewersOpt.has_value()) {
         output.error(std::string(ruleUsage));
-        return;
+        return std::nullopt;
     }
-    auto* level = origin.getLevel();
-    if (!level || !openWorld(*level)) {
-        output.error("Glow world storage is unavailable.");
-        return;
-    }
-
-    std::vector<core::TagRuleKey> rows;
-    size_t                        observerCount = 1;
-    if (params.viewers.has_value()) {
-        auto viewerSelector = *params.viewers;
+    std::vector<GlowPlayerKeyV1> result;
+    if (viewersOpt.has_value()) {
+        auto viewerSelector = *viewersOpt;
         bindRelativeOrigin(viewerSelector);
         auto viewers = viewerSelector.results(origin);
         if (viewers.empty()) {
             output.error("No glow observers matched.");
-            return;
+            return std::nullopt;
         }
-        observerCount = viewers.size();
-        rows.reserve(observerCount);
+        result.reserve(viewers.size());
         for (auto* viewer : viewers) {
-            if (viewer) rows.push_back({playerKey(*viewer), params.tag});
+            if (viewer) result.push_back(playerKey(*viewer));
+        }
+        if (result.empty()) {
+            output.error("No glow observers matched.");
+            return std::nullopt;
         }
     } else {
-        rows.push_back({GlowPlayerKeyV1{}, params.tag});
+        result.push_back(GlowPlayerKeyV1{});
     }
-
-    size_t     changed{};
-    const auto status = mutateTagRules(rows, color, &changed);
-    if (status != GLOW_OK) {
-        output.error(fmt::format("Glow tag rule update failed ({}).", status));
-        return;
-    }
-    output.success(fmt::format(
-        "Glow updated {} tag rule(s) for tag '{}' ({}).",
-        changed,
-        params.tag,
-        params.viewers.has_value() ? fmt::format("{} observer(s)", observerCount) : std::string("all observers")
-    ));
+    return result;
 }
 
-void listTagRules(CommandOrigin const& origin, CommandOutput& output) {
+void applyAutoRuleSpec(
+    CommandOrigin const&                                  origin,
+    CommandOutput&                                        output,
+    core::AutoRuleSpec const&                             spec,
+    std::optional<GlowRgbV1>                              color,
+    ll::command::Optional<ObserverKeyword> const&         players,
+    ll::command::Optional<CommandSelector<Player>> const& viewersOpt
+) {
+    if (!core::isValidAutoRuleSpec(spec)) {
+        output.error("Glow auto-rule parameters are out of range or invalid.");
+        return;
+    }
+    const auto viewerKeys = resolveRuleViewers(origin, output, players, viewersOpt);
+    if (!viewerKeys) return;
+
     auto* level = origin.getLevel();
     if (!level || !openWorld(*level)) {
         output.error("Glow world storage is unavailable.");
         return;
     }
 
-    std::optional<std::vector<core::StoredTagRule>> rules;
-    {
-        std::lock_guard lock(worldMutex);
-        if (storage.isOpen() && worldLevel == level) {
-            rules = storage.loadAllTagRules();
-        }
-    }
-    if (!rules) {
-        output.error("Glow tag rules are unavailable.");
+    std::vector<core::AutoRuleKey> rows;
+    rows.reserve(viewerKeys->size());
+    for (auto const& vk : *viewerKeys) rows.push_back({vk, spec});
+
+    size_t     changed{};
+    const auto status = mutateAutoRules(rows, color, &changed);
+    if (status != GLOW_OK) {
+        output.error(fmt::format("Glow rule update failed ({}).", status));
         return;
     }
-    if (rules->empty()) {
-        output.success("Glow tag rules: none.");
+    output.success(fmt::format(
+        "Glow updated {} auto-glow rule(s) for '{}' ({}).",
+        changed,
+        core::canonicalAutoRuleKey(spec),
+        viewersOpt.has_value() ? fmt::format("{} observer(s)", viewerKeys->size()) : std::string("all observers")
+    ));
+}
+
+std::optional<core::AutoRuleSpec> buildConditionRule(
+    CommandOutput& output,
+    std::string_view tag,
+    std::string_view entityTypeRaw,
+    float            rangeBlocks,
+    int              maxHp
+) {
+    core::AutoRuleSpec spec;
+    if (!tag.empty()) {
+        if (!core::isValidTagName(tag)) {
+            output.error("Glow tag name must be 1..128 non-control characters without leading or trailing spaces.");
+            return std::nullopt;
+        }
+        spec.tag = std::string(tag);
+    }
+    if (!entityTypeRaw.empty()) {
+        const auto norm = core::normalizeEntityType(entityTypeRaw);
+        if (!norm) {
+            output.error("Glow entity_type must be a valid Bedrock identifier (e.g. skeleton or minecraft:skeleton).");
+            return std::nullopt;
+        }
+        spec.entityType = *norm;
+    }
+    if (rangeBlocks != 0.0f) {
+        if (!std::isfinite(rangeBlocks) || rangeBlocks <= 0.0f || rangeBlocks > core::kMaxRuleDistance) {
+            output.error(fmt::format("Glow rule range must be between 0.1 and {:.0f} blocks.", core::kMaxRuleDistance));
+            return std::nullopt;
+        }
+        spec.maxDistance = core::roundDistanceValue(rangeBlocks);
+        if (spec.maxDistance <= 0.0f) {
+            output.error("Glow rule range is too small.");
+            return std::nullopt;
+        }
+    }
+    if (maxHp != 0) {
+        if (maxHp < 1 || maxHp > 100) {
+            output.error("Glow rule hp threshold percentage must be between 1 and 100.");
+            return std::nullopt;
+        }
+        spec.maxHealthPct = static_cast<uint32_t>(maxHp);
+    }
+    if (!core::isValidAutoRuleSpec(spec)) {
+        output.error("Glow auto-rule specification is invalid.");
+        return std::nullopt;
+    }
+    return spec;
+}
+
+std::optional<GlowRgbV1> requireCommandColor(CommandOutput& output, std::string_view input) {
+    const auto color = parseColor(input);
+    if (!color) {
+        output.error("Glow color must be a supported name, \"#RRGGBB\", 0xRRGGBB, or RRGGBB.");
+        return std::nullopt;
+    }
+    return color;
+}
+
+void listAutoRules(CommandOrigin const& origin, CommandOutput& output) {
+    auto* level = origin.getLevel();
+    if (!level || !openWorld(*level)) {
+        output.error("Glow world storage is unavailable.");
         return;
     }
 
-    std::string message = fmt::format("Glow tag rules ({}):", rules->size());
+    std::optional<std::vector<core::StoredAutoRule>> rules;
+    {
+        std::lock_guard lock(worldMutex);
+        if (storage.isOpen() && worldLevel == level) {
+            rules = storage.loadAllAutoRules();
+        }
+    }
+    if (!rules) {
+        output.error("Glow auto-glow rules are unavailable.");
+        return;
+    }
+    if (rules->empty()) {
+        output.success("Glow auto-glow rules: none.");
+        return;
+    }
+
+    std::string message = fmt::format("Glow auto-glow rules ({}):", rules->size());
     for (auto const& rule : *rules) {
         std::string scope = "all";
         if (!core::isWildcardPlayerKey(rule.viewer)) {
@@ -420,14 +587,27 @@ void listTagRules(CommandOrigin const& origin, CommandOutput& output) {
                 scope = uuid.asString();
             }
         }
-        message += fmt::format(
-            "\n- tag={} color=#{:02X}{:02X}{:02X} viewer={}",
-            rule.tag,
-            rule.color.red,
-            rule.color.green,
-            rule.color.blue,
-            scope
-        );
+        const bool pureTag = !rule.spec.tag.empty() && rule.spec.entityType.empty()
+                          && rule.spec.maxDistance <= 0.0f && rule.spec.maxHealthPct == 0u;
+        if (pureTag) {
+            message += fmt::format(
+                "\n- tag={} color=#{:02X}{:02X}{:02X} viewer={}",
+                rule.spec.tag,
+                rule.color.red,
+                rule.color.green,
+                rule.color.blue,
+                scope
+            );
+        } else {
+            message += fmt::format(
+                "\n- rule={} color=#{:02X}{:02X}{:02X} viewer={}",
+                rule.ruleKey,
+                rule.color.red,
+                rule.color.green,
+                rule.color.blue,
+                scope
+            );
+        }
     }
     output.success(message);
 }
@@ -468,6 +648,30 @@ void showParserUsage(ll::event::ExecutedCommandEvent const& event) {
     event.minecraftCommands().handleOutput(*origin, output);
 }
 
+std::optional<core::AutoRuleSpec> ruleSpecFromApi(GlowAutoRuleV1 const* rule) {
+    if (!rule || rule->size < sizeof(GlowAutoRuleV1)) return std::nullopt;
+    if (!core::isWildcardPlayerKey(rule->viewer) && !core::isValidPlayerKey(rule->viewer)) return std::nullopt;
+
+    core::AutoRuleSpec spec;
+    if (rule->tag && rule->tag[0] != '\0') spec.tag = rule->tag;
+    if (rule->entity_type && rule->entity_type[0] != '\0') {
+        const auto norm = core::normalizeEntityType(rule->entity_type);
+        if (!norm) return std::nullopt;
+        spec.entityType = *norm;
+    }
+    if (rule->max_distance != 0.0f) {
+        if (!std::isfinite(rule->max_distance) || rule->max_distance <= 0.0f
+            || rule->max_distance > core::kMaxRuleDistance) {
+            return std::nullopt;
+        }
+        spec.maxDistance = core::roundDistanceValue(rule->max_distance);
+        if (spec.maxDistance <= 0.0f) return std::nullopt;
+    }
+    if (rule->max_health_pct > 100u) return std::nullopt;
+    spec.maxHealthPct = rule->max_health_pct;
+    return core::isValidAutoRuleSpec(spec) ? std::optional{std::move(spec)} : std::nullopt;
+}
+
 void registerCommands() {
     auto& command = ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
         "glow",
@@ -480,17 +684,30 @@ void registerCommands() {
         .required("color")
         .optional("players")
         .optional("viewers")
+        .optional("duration")
+        .optional("seconds")
         .execute([](CommandOrigin const& origin, CommandOutput& output, SetSelection const& params) {
             if (!params.players.has_value() || !params.viewers.has_value()) {
                 output.error(std::string(setUsage));
                 return;
             }
-            const auto color = parseColor(params.color);
-            if (!color) {
-                output.error("Glow color must be a supported name, \"#RRGGBB\", 0xRRGGBB, or RRGGBB.");
+            if (params.duration.has_value() != params.seconds.has_value()) {
+                output.error(std::string(setUsage));
                 return;
             }
-            applySelection(origin, output, params, color);
+            uint64_t durationMs = 0;
+            if (params.seconds.has_value()) {
+                const float sec = *params.seconds;
+                if (!std::isfinite(sec) || sec <= 0.0f
+                    || static_cast<double>(sec) * 1000.0 > static_cast<double>(core::kMaxMarkDurationMs)) {
+                    output.error("Glow duration must be > 0 and at most 31536000 seconds.");
+                    return;
+                }
+                durationMs = std::max<uint64_t>(1ull, static_cast<uint64_t>(std::llround(static_cast<double>(sec) * 1000.0)));
+            }
+            const auto color = requireCommandColor(output, params.color);
+            if (!color) return;
+            applySelection(origin, output, params, color, durationMs);
         });
     command.overload<ClearSelection>()
         .text("clear")
@@ -549,6 +766,8 @@ void registerCommands() {
                 static_cast<uint32_t>(params.count)
             );
         });
+
+    // /glow rule set <tag|expr> <color> [players <viewers>]
     command.overload<SetRuleSelection>()
         .text("rule")
         .text("set")
@@ -557,13 +776,137 @@ void registerCommands() {
         .optional("players")
         .optional("viewers")
         .execute([](CommandOrigin const& origin, CommandOutput& output, SetRuleSelection const& params) {
-            const auto color = parseColor(params.color);
-            if (!color) {
-                output.error("Glow color must be a supported name, \"#RRGGBB\", 0xRRGGBB, or RRGGBB.");
+            const auto spec = core::parseAutoRuleExpression(params.tag);
+            if (!spec) {
+                output.error(
+                    "Glow rule must be a tag (1..128 chars) or expression like "
+                    "\"type=skeleton,range=12,hp<=50\"."
+                );
                 return;
             }
-            applyRuleSelection(origin, output, params, color);
+            const auto color = requireCommandColor(output, params.color);
+            if (!color) return;
+            applyAutoRuleSpec(origin, output, *spec, color, params.players, params.viewers);
         });
+
+    // /glow rule type <entity_type> <color> [range <blocks>] [hp <max_hp>] [players <viewers>]
+    command.overload<TypeRuleSelection>()
+        .text("rule")
+        .text("type")
+        .required("entity_type")
+        .required("color")
+        .optional("players")
+        .optional("viewers")
+        .execute([](CommandOrigin const& origin, CommandOutput& output, TypeRuleSelection const& params) {
+            const auto spec = buildConditionRule(output, {}, params.entity_type, 0.0f, 0);
+            if (!spec) return;
+            const auto color = requireCommandColor(output, params.color);
+            if (!color) return;
+            applyAutoRuleSpec(origin, output, *spec, color, params.players, params.viewers);
+        });
+    command.overload<TypeRuleRangeSelection>()
+        .text("rule")
+        .text("type")
+        .required("entity_type")
+        .required("color")
+        .text("range")
+        .required("blocks")
+        .optional("players")
+        .optional("viewers")
+        .execute([](CommandOrigin const& origin, CommandOutput& output, TypeRuleRangeSelection const& params) {
+            const auto spec = buildConditionRule(output, {}, params.entity_type, params.blocks, 0);
+            if (!spec) return;
+            const auto color = requireCommandColor(output, params.color);
+            if (!color) return;
+            applyAutoRuleSpec(origin, output, *spec, color, params.players, params.viewers);
+        });
+    command.overload<TypeRuleHpSelection>()
+        .text("rule")
+        .text("type")
+        .required("entity_type")
+        .required("color")
+        .text("hp")
+        .required("max_hp")
+        .optional("players")
+        .optional("viewers")
+        .execute([](CommandOrigin const& origin, CommandOutput& output, TypeRuleHpSelection const& params) {
+            const auto spec = buildConditionRule(output, {}, params.entity_type, 0.0f, params.max_hp);
+            if (!spec) return;
+            const auto color = requireCommandColor(output, params.color);
+            if (!color) return;
+            applyAutoRuleSpec(origin, output, *spec, color, params.players, params.viewers);
+        });
+    command.overload<TypeRuleRangeHpSelection>()
+        .text("rule")
+        .text("type")
+        .required("entity_type")
+        .required("color")
+        .text("range")
+        .required("blocks")
+        .text("hp")
+        .required("max_hp")
+        .optional("players")
+        .optional("viewers")
+        .execute([](CommandOrigin const& origin, CommandOutput& output, TypeRuleRangeHpSelection const& params) {
+            const auto spec = buildConditionRule(output, {}, params.entity_type, params.blocks, params.max_hp);
+            if (!spec) return;
+            const auto color = requireCommandColor(output, params.color);
+            if (!color) return;
+            applyAutoRuleSpec(origin, output, *spec, color, params.players, params.viewers);
+        });
+
+    // /glow rule tag <tag> <color> range <blocks> [hp <max_hp>] [players <viewers>]
+    command.overload<TagRuleRangeSelection>()
+        .text("rule")
+        .text("tag")
+        .required("tag")
+        .required("color")
+        .text("range")
+        .required("blocks")
+        .optional("players")
+        .optional("viewers")
+        .execute([](CommandOrigin const& origin, CommandOutput& output, TagRuleRangeSelection const& params) {
+            const auto spec = buildConditionRule(output, params.tag, {}, params.blocks, 0);
+            if (!spec) return;
+            const auto color = requireCommandColor(output, params.color);
+            if (!color) return;
+            applyAutoRuleSpec(origin, output, *spec, color, params.players, params.viewers);
+        });
+    command.overload<TagRuleHpSelection>()
+        .text("rule")
+        .text("tag")
+        .required("tag")
+        .required("color")
+        .text("hp")
+        .required("max_hp")
+        .optional("players")
+        .optional("viewers")
+        .execute([](CommandOrigin const& origin, CommandOutput& output, TagRuleHpSelection const& params) {
+            const auto spec = buildConditionRule(output, params.tag, {}, 0.0f, params.max_hp);
+            if (!spec) return;
+            const auto color = requireCommandColor(output, params.color);
+            if (!color) return;
+            applyAutoRuleSpec(origin, output, *spec, color, params.players, params.viewers);
+        });
+    command.overload<TagRuleRangeHpSelection>()
+        .text("rule")
+        .text("tag")
+        .required("tag")
+        .required("color")
+        .text("range")
+        .required("blocks")
+        .text("hp")
+        .required("max_hp")
+        .optional("players")
+        .optional("viewers")
+        .execute([](CommandOrigin const& origin, CommandOutput& output, TagRuleRangeHpSelection const& params) {
+            const auto spec = buildConditionRule(output, params.tag, {}, params.blocks, params.max_hp);
+            if (!spec) return;
+            const auto color = requireCommandColor(output, params.color);
+            if (!color) return;
+            applyAutoRuleSpec(origin, output, *spec, color, params.players, params.viewers);
+        });
+
     command.overload<ClearRuleSelection>()
         .text("rule")
         .text("clear")
@@ -571,21 +914,124 @@ void registerCommands() {
         .optional("players")
         .optional("viewers")
         .execute([](CommandOrigin const& origin, CommandOutput& output, ClearRuleSelection const& params) {
-            applyRuleSelection(origin, output, params, std::nullopt);
+            const auto spec = core::parseAutoRuleExpression(params.tag);
+            if (!spec) {
+                output.error("Glow rule must be a valid tag or rule expression.");
+                return;
+            }
+            applyAutoRuleSpec(origin, output, *spec, std::nullopt, params.players, params.viewers);
         });
+
+    command.overload<ClearTypeRuleSelection>()
+        .text("rule")
+        .text("clear_type")
+        .required("entity_type")
+        .optional("players")
+        .optional("viewers")
+        .execute([](CommandOrigin const& origin, CommandOutput& output, ClearTypeRuleSelection const& params) {
+            const auto normType = core::normalizeEntityType(params.entity_type);
+            if (!normType) {
+                output.error("Glow entity_type must be a valid Bedrock identifier.");
+                return;
+            }
+            if (params.players.has_value() != params.viewers.has_value()) {
+                output.error(std::string(ruleUsage));
+                return;
+            }
+            auto* level = origin.getLevel();
+            if (!level || !openWorld(*level)) {
+                output.error("Glow world storage is unavailable.");
+                return;
+            }
+            size_t totalChanged = 0;
+            if (params.viewers.has_value()) {
+                auto viewerSelector = *params.viewers;
+                bindRelativeOrigin(viewerSelector);
+                auto viewers = viewerSelector.results(origin);
+                if (viewers.empty()) {
+                    output.error("No glow observers matched.");
+                    return;
+                }
+                std::lock_guard lock(worldMutex);
+                if (!storage.isOpen() || worldThread != std::this_thread::get_id()) {
+                    output.error("Glow world storage is unavailable on this thread.");
+                    return;
+                }
+                for (auto* viewer : viewers) {
+                    if (!viewer) continue;
+                    size_t c{};
+                    if (storage.clearAutoRulesByType(playerKey(*viewer), *normType, &c) == GLOW_OK) totalChanged += c;
+                }
+                syncRevisionLocked();
+            } else {
+                std::lock_guard lock(worldMutex);
+                if (!storage.isOpen() || worldThread != std::this_thread::get_id()) {
+                    output.error("Glow world storage is unavailable on this thread.");
+                    return;
+                }
+                storage.clearAutoRulesByType(std::nullopt, *normType, &totalChanged);
+                syncRevisionLocked();
+            }
+            output.success(fmt::format("Glow cleared {} auto-glow rule(s) matching type '{}'.", totalChanged, *normType));
+        });
+
+    command.overload<ClearAllRulesSelection>()
+        .text("rule")
+        .text("clear_all")
+        .optional("players")
+        .optional("viewers")
+        .execute([](CommandOrigin const& origin, CommandOutput& output, ClearAllRulesSelection const& params) {
+            if (params.players.has_value() != params.viewers.has_value()) {
+                output.error(std::string(ruleUsage));
+                return;
+            }
+            auto* level = origin.getLevel();
+            if (!level || !openWorld(*level)) {
+                output.error("Glow world storage is unavailable.");
+                return;
+            }
+            std::vector<GlowPlayerKeyV1> viewerKeys;
+            if (params.viewers.has_value()) {
+                auto viewerSelector = *params.viewers;
+                bindRelativeOrigin(viewerSelector);
+                auto viewers = viewerSelector.results(origin);
+                if (viewers.empty()) {
+                    output.error("No glow observers matched.");
+                    return;
+                }
+                for (auto* viewer : viewers) {
+                    if (viewer) viewerKeys.push_back(playerKey(*viewer));
+                }
+            }
+            size_t   changed{};
+            uint32_t status{};
+            {
+                std::lock_guard lock(worldMutex);
+                if (!storage.isOpen() || worldThread != std::this_thread::get_id()) {
+                    output.error("Glow world storage is unavailable on this thread.");
+                    return;
+                }
+                status = storage.clearAllAutoRules(viewerKeys, &changed);
+                syncRevisionLocked();
+            }
+            if (status != GLOW_OK) {
+                output.error(fmt::format("Glow rule clear failed ({}).", status));
+                return;
+            }
+            output.success(fmt::format("Glow cleared {} auto-glow rule(s).", changed));
+        });
+
     command.overload<ListRuleSelection>()
         .text("rule")
         .text("list")
         .execute([](CommandOrigin const& origin, CommandOutput& output, ListRuleSelection const&) {
-            listTagRules(origin, output);
+            listAutoRules(origin, output);
         });
 }
 
 } // namespace
 
-std::optional<GlowRgbV1> parseColor(std::string_view input) {
-    return core::parseColor(input);
-}
+std::optional<GlowRgbV1> parseColor(std::string_view input) { return core::parseColor(input); }
 
 GlowPlayerKeyV1 playerKey(Player const& player) {
     auto const& uuid = player.getUuid();
@@ -603,13 +1049,16 @@ GlowTargetKeyV1 targetKey(Actor const& actor) {
 std::optional<std::vector<core::StoredMark>> loadMarks(Level& level, GlowPlayerKeyV1 viewer) {
     std::lock_guard lock(worldMutex);
     if (!openWorldLocked(level) || worldLevel != &level) return std::nullopt;
-    return storage.loadViewerMarks(viewer);
+    const auto nowEpoch = core::nowEpochMs();
+    storage.purgeExpiredMarks(nowEpoch);
+    syncRevisionLocked();
+    return storage.loadViewerMarks(viewer, nowEpoch);
 }
 
 std::vector<core::ResolvedMark> resolveMarks(
-    Level&                             level,
-    std::span<core::StoredMark const>  rows,
-    Player const*                      dimensionObserver
+    Level&                            level,
+    std::span<core::StoredMark const> rows,
+    Player const*                     dimensionObserver
 ) {
     std::vector<core::ResolvedMark> results;
     results.reserve(rows.size());
@@ -619,7 +1068,9 @@ std::vector<core::ResolvedMark> resolveMarks(
                         : level.getPlayer(mce::UUID{row.target.first, row.target.second});
         if (actor && (!dimensionObserver || actor->getDimensionId() == dimensionObserver->getDimensionId())) {
             const auto runtimeId = actor->getRuntimeID().rawID;
-            if (runtimeId != 0) results.push_back({actor->getOrCreateUniqueID().rawID, runtimeId, row.color});
+            if (runtimeId != 0) {
+                results.push_back({actor->getOrCreateUniqueID().rawID, runtimeId, row.color, row.expiresAtMs});
+            }
         }
     }
     return results;
@@ -633,11 +1084,11 @@ std::vector<core::ResolvedMark> resolveEffectiveMarks(
 ) {
     auto results = resolveMarks(level, explicitRows, dimensionObserver);
 
-    MarkStorage::TagRuleSnapshot ruleSnapshot;
+    MarkStorage::AutoRuleSnapshot ruleSnapshot;
     {
         std::lock_guard lock(worldMutex);
-        if (openWorldLocked(level) && worldLevel == &level && storage.hasTagRules()) {
-            ruleSnapshot = storage.snapshotTagRules(viewer);
+        if (openWorldLocked(level) && worldLevel == &level && storage.hasAutoRules()) {
+            ruleSnapshot = storage.snapshotAutoRules(viewer);
         }
     }
     if (ruleSnapshot.empty()) return results;
@@ -646,15 +1097,42 @@ std::vector<core::ResolvedMark> resolveEffectiveMarks(
     explicitIds.reserve(results.size());
     for (auto const& mark : results) explicitIds.insert(mark.actor);
 
+    std::optional<Vec3> observerPos;
+    if (dimensionObserver) observerPos = dimensionObserver->getPosition();
+
+    const std::vector<std::string> emptyTags;
     for (auto const* actor : level.getRuntimeActorList()) {
         if (!actor || (dimensionObserver && actor->getDimensionId() != dimensionObserver->getDimensionId())) continue;
         const auto runtimeId = actor->getRuntimeID().rawID;
-        if (runtimeId == 0 || !actor->hasTags()) continue;
+        if (runtimeId == 0) continue;
+        if (ruleSnapshot.onlyTagRules && !actor->hasTags()) continue;
         const auto uniqueId = actor->getOrCreateUniqueID().rawID;
         if (explicitIds.contains(uniqueId)) continue;
-        const auto tags = actor->getTags();
-        if (const auto color = MarkStorage::matchTagRuleSnapshot(ruleSnapshot, tags)) {
-            results.push_back({uniqueId, runtimeId, *color});
+
+        const std::vector<std::string> actorTags = actor->hasTags() ? actor->getTags() : emptyTags;
+        std::optional<double>          distSq;
+        if (observerPos) {
+            auto const& actorPos = actor->getPosition();
+            const double dx      = static_cast<double>(actorPos.x) - static_cast<double>(observerPos->x);
+            const double dy      = static_cast<double>(actorPos.y) - static_cast<double>(observerPos->y);
+            const double dz      = static_cast<double>(actorPos.z) - static_cast<double>(observerPos->z);
+            distSq               = dx * dx + dy * dy + dz * dz;
+        }
+        std::optional<int> hp;
+        std::optional<int> maxHp;
+        if (ruleSnapshot.needsHealth) {
+            hp    = actor->getHealth();
+            maxHp = actor->getMaxHealth();
+        }
+        if (const auto color = MarkStorage::matchAutoRuleSnapshot(
+                ruleSnapshot,
+                actorTags,
+                actor->getTypeName(),
+                distSq,
+                hp,
+                maxHp
+            )) {
+            results.push_back({uniqueId, runtimeId, *color, 0});
         }
     }
     return results;
@@ -674,9 +1152,7 @@ core::OutlineSettings outlineSettings() {
     return storage.settings();
 }
 
-uint64_t worldRevision() {
-    return cachedRevision.load(std::memory_order_acquire);
-}
+uint64_t worldRevision() { return cachedRevision.load(std::memory_order_acquire); }
 
 void enable() {
     auto& events = ll::event::EventBus::getInstance();
@@ -687,7 +1163,16 @@ void enable() {
     }
     commandUsageListener = events.emplaceListener<ll::event::ExecutedCommandEvent>(showParserUsage);
     commandListener      = events.emplaceListener<ll::event::ServerCommandRegisterEvent>([](auto&) { registerCommands(); });
-    tickListener         = events.emplaceListener<ll::event::ServerLevelTickEvent>([](auto& event) { openWorld(event.level()); });
+    tickListener         = events.emplaceListener<ll::event::ServerLevelTickEvent>([](auto& event) {
+        {
+            std::lock_guard lock(worldMutex);
+            if (openWorldLocked(event.level())) {
+                storage.purgeExpiredMarks(core::nowEpochMs());
+                syncRevisionLocked();
+            }
+        }
+        tickStyleUiForms(event.level());
+    });
 }
 
 void disable() {
@@ -716,7 +1201,14 @@ bool hasWorld() {
 
 uint32_t setMark(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, GlowRgbV1 color) {
     const core::MarkKey mark{viewer, target};
-    return mutate({&mark, 1}, color);
+    return mutate({&mark, 1}, color, nullptr, 0);
+}
+
+uint32_t setMarkWithTtl(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, GlowRgbV1 color, uint64_t durationMs) {
+    if (durationMs > core::kMaxMarkDurationMs) return GLOW_INVALID_ARGUMENT;
+    const core::MarkKey mark{viewer, target};
+    const int64_t       expiresAtMs = durationMs == 0 ? 0 : core::nowEpochMs() + static_cast<int64_t>(durationMs);
+    return mutate({&mark, 1}, color, nullptr, expiresAtMs);
 }
 
 uint32_t clearMark(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target) {
@@ -728,7 +1220,28 @@ uint32_t readMark(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, GlowRgbV1* out
     std::lock_guard lock(worldMutex);
     if (!output || !core::isValidMarkKey({viewer, target})) return GLOW_INVALID_ARGUMENT;
     if (!storage.isOpen()) return worldLevel ? GLOW_STORAGE_ERROR : GLOW_NO_WORLD;
-    return storage.readMark(viewer, target, output);
+    return storage.readMark(viewer, target, output, core::nowEpochMs());
+}
+
+uint32_t readMarkInfo(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, GlowMarkInfoV1* output) {
+    std::lock_guard lock(worldMutex);
+    if (!output || !core::isValidMarkKey({viewer, target})) return GLOW_INVALID_ARGUMENT;
+    if (!storage.isOpen()) return worldLevel ? GLOW_STORAGE_ERROR : GLOW_NO_WORLD;
+    return storage.readMarkInfo(viewer, target, output, core::nowEpochMs());
+}
+
+uint32_t setAutoRule(GlowAutoRuleV1 const* rule) {
+    const auto spec = ruleSpecFromApi(rule);
+    if (!spec) return GLOW_INVALID_ARGUMENT;
+    const core::AutoRuleKey key{rule->viewer, *spec};
+    return mutateAutoRules({&key, 1}, rule->color);
+}
+
+uint32_t clearAutoRule(GlowAutoRuleV1 const* rule) {
+    const auto spec = ruleSpecFromApi(rule);
+    if (!spec) return GLOW_INVALID_ARGUMENT;
+    const core::AutoRuleKey key{rule->viewer, *spec};
+    return mutateAutoRules({&key, 1}, std::nullopt);
 }
 
 } // namespace glow::host

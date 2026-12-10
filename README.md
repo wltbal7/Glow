@@ -36,11 +36,12 @@ Per-observer entity outline mod for **Minecraft Bedrock `1.26.60`** (`1.26.60.05
 ## Key Features
 
 - **Per-Observer Visibility Isolation**: Player A sees their own marked outlines and colors without affecting Player B or uninvolved observers.
-- **Entity Tag Auto-Glow Rules (`/glow rule`)**: Automatically outline entities matching any scoreboard/entity tag, with viewer-specific or global rules stored in SQLite (`schema v3`).
+- **Timed Entity Outlines & Final-2s Pulse (`duration`)**: Schedule temporary highlights (`duration <seconds>`) persisted in SQLite (`schema v4`) with automatic expiry purge and a smooth 2-second client-side pre-expiry fade/pulse animated via per-owner HLSL palette alpha without packet spam.
+- **Generalized Auto-Glow Rules (`/glow rule`)**: Match entities automatically by scoreboard **tag**, **entity type** (`minecraft:skeleton`, etc.), maximum block **range**, and low-HP percentage (`hp`), scoped per viewer or globally (`explicit > viewer > global`, higher specificity DESC, then `ruleKey` ASC).
 - **RenderDragon D3D12 `1×` Mask + 8×8 Tile Pipeline**: Offscreen non-MSAA coverage capture avoids world-block/UI pollution, supports up to `254` concurrent targets (`32` default), preserves depth ordering between overlapping outlines, renders cleanly behind opaque blocks, and captures `Warden`, `AreaEffectCloud` particle quads, `Lightning`, and `OminousItemSpawner` display items.
-- **Client Local Style Customization (`/glowstyle`)**: Override `darkEdge` / `halo`, scale outline width (`0.5..2.0`, using dedicated wide composite shader permutations), and tune `haloIntensity` (`0.0..2.0`) locally with atomic persistence to `mods/Glow/config/client_style.json`.
-- **SQLite Persistence & Ordered Delta Sync**: Stores marks, tag rules, and settings under `<world>/glow/state.sqlite3`, syncing cleanly across hot rejoins, chunk unloads, and world reloads.
-- **Versioned Native C API (`glowGetApiV1`)**: Exposes a stable C ABI in [`include/glow/api_v1.h`](include/glow/api_v1.h) for companion LeviLamina mods.
+- **Client Local Toggle, Hotkeys & Graphical Settings Panel (`/glowstyle`, `F7`/`F8`)**: Toggle all Glow outlines locally (`F7` by default, with HUD actionbar confirmation), customize remappable hotkeys, width (`0.5..2.0`), `haloIntensity` (`0.0..2.0`), and `darkEdge`/`halo` overrides via commands or the native **Glow Client Settings** `CustomForm` panel (`/glowstyle ui` or `F8`) without OP permission, persisted atomically to `mods/Glow/config/client_style.json`.
+- **SQLite Persistence & Ordered Delta Sync**: Stores marks, deadlines, generalized auto-rules, and settings under `<world>/glow/state.sqlite3` (`schema v4` with automatic v2/v3 migration), syncing cleanly across hot rejoins, chunk unloads, and world reloads.
+- **Versioned Native C API (`glowGetApiV1`)**: Exposes a backward-compatible C ABI in [`include/glow/api_v1.h`](include/glow/api_v1.h) with `GLOW_API_V1_HAS_FIELD` extensions (`set_mark_with_ttl`, `get_mark_info`, `request_set_mark_with_ttl`, `set_auto_rule`, `clear_auto_rule`) for companion LeviLamina mods.
 
 ---
 
@@ -48,12 +49,16 @@ Per-observer entity outline mod for **Minecraft Bedrock `1.26.60`** (`1.26.60.05
 
 ### Server / Host Commands (`/glow`, requires `GameDirectors` / OP)
 
-- **Explicit entity marks**:
-  - `/glow set <targets> <color> players <observers>`
-  - `/glow clear <targets> players <observers>`
-- **Entity Tag auto-glow rules** (explicit marks override viewer rules; viewer rules override global rules; multiple matching tags resolve in lexicographical tag order):
-  - `/glow rule set <tag> <color> [players <observers>]`
-  - `/glow rule clear <tag> [players <observers>]`
+- **Explicit & timed entity marks**:
+  - `/glow set <targets> <color> [players <observers>] [duration <seconds>]`
+  - `/glow clear <targets> [players <observers>]`
+- **Auto-glow rules** (`explicit > viewer > global` > higher specificity DESC > lexicographical `ruleKey` ASC):
+  - `/glow rule set <tag_or_expr> <color> [players <observers>]` *(tag name or composite expression like `type=skeleton,range=12,hp<=50`)*
+  - `/glow rule type <entity_type> <color> [range <blocks>] [hp <max_hp>] [players <observers>]`
+  - `/glow rule tag <tag> <color> [range <blocks>] [hp <max_hp>] [players <observers>]`
+  - `/glow rule clear <tag_or_rule_key> [players <observers>]`
+  - `/glow rule clear_type <entity_type> [players <observers>]`
+  - `/glow rule clear_all [players <observers>]`
   - `/glow rule list`
 - **World rendering settings**:
   - `/glow config darkEdge on|off` *(default: `on`)*
@@ -64,17 +69,21 @@ Supported `<color>` formats:
 - 6-digit hex strings: quoted `"#RRGGBB"`, `0xRRGGBB` / `0XRRGGBB`, or bare `RRGGBB`
 - 30 case-insensitive named colors: `aqua`, `black`, `blue`, `brown`, `cyan`, `dark_aqua`, `dark_blue`, `dark_gray`, `dark_green`, `dark_grey`, `dark_purple`, `dark_red`, `gold`, `gray`, `green`, `grey`, `light_purple`, `lime`, `magenta`, `maroon`, `navy`, `olive`, `orange`, `pink`, `purple`, `red`, `silver`, `teal`, `white`, `yellow`
 
-### Client Local Commands (`/glowstyle`, permission `Any`)
+### Client Local Commands, Hotkeys & UI (`/glowstyle`, permission `Any`)
 
 Persists to `mods/Glow/config/client_style.json`:
 
-- `/glowstyle` or `/glowstyle show` — display active local style settings
+- `/glowstyle` or `/glowstyle show` — display active local style settings & hotkeys
+- `/glowstyle on|off|toggle` — turn all Glow outlines on/off locally *(default: `on`)*
+- `/glowstyle ui` — open the graphical **Glow Client Settings** panel (`CustomForm`, works in Singleplayer & Glow-enabled BDS Multiplayer)
+- `/glowstyle key <name|none>` — remap the outline toggle hotkey *(default: `F7`)*
+- `/glowstyle ui_key <name|none>` — remap the settings panel hotkey *(default: `F8`)*
 - `/glowstyle width <0.5..2.0>` — scale outline stroke thickness *(default: `1.0`)*
 - `/glowstyle halo_intensity <0.0..2.0>` — adjust outer halo glow multiplier *(default: `1.0`)*
 - `/glowstyle dark_edge <auto|on|off>` — follow world setting (`auto`) or force `on`/`off` locally
 - `/glowstyle halo <auto|on|off>` — follow world setting (`auto`) or force `on`/`off` locally
 - `/glowstyle reload` — reload `client_style.json` from disk
-- `/glowstyle reset` — reset local style overrides back to defaults
+- `/glowstyle reset` — reset local style overrides, enabled toggle, and hotkeys back to defaults
 
 ---
 
@@ -90,7 +99,7 @@ GlowApiV1 const* api = NULL;
 if (HMODULE dll = GetModuleHandleW(L"Glow.dll")) {
     auto* getApi = (GlowApiV1 const* (*)(void))GetProcAddress(dll, "glowGetApiV1");
     GlowApiV1 const* candidate = getApi ? getApi() : NULL;
-    if (candidate && candidate->version == 1 && candidate->size >= sizeof(GlowApiV1)) {
+    if (candidate && candidate->version == 1 && candidate->size >= GLOW_API_V1_0_MIN_SIZE) {
         api = candidate;
     }
 }
@@ -100,24 +109,28 @@ if (api && api->get_context(&ctx) == GLOW_OK && (ctx.capabilities & GLOW_CAP_LOC
     GlowPlayerKeyV1 viewer = {viewerUuidA, viewerUuidB};
     GlowTargetKeyV1 target = {GLOW_TARGET_ACTOR, 0, (uint64_t)actorUniqueRawId, 0};
     GlowRgbV1       gold   = {255, 170, 0};
-    api->set_mark(viewer, target, gold);
+    if (GLOW_API_V1_HAS_FIELD(api, set_mark_with_ttl)) {
+        api->set_mark_with_ttl(viewer, target, gold, 5000); /* 5s TTL; 0 = permanent */
+    } else {
+        api->set_mark(viewer, target, gold);
+    }
 }
 ```
 
-- On authoritative hosts (`GLOW_ROLE_AUTHORITY`), call `set_mark`, `clear_mark`, and `get_mark` synchronously on the game thread.
-- On remote clients (`GLOW_ROLE_REMOTE`), inspect `ctx.sync == GLOW_SYNC_READY` and mutate asynchronously with `request_set_mark` / `request_clear_mark` + `poll_result`.
+- On authoritative hosts (`GLOW_ROLE_AUTHORITY`), call `set_mark`, `set_mark_with_ttl`, `clear_mark`, `get_mark`, `get_mark_info`, `set_auto_rule`, and `clear_auto_rule` synchronously on the game thread.
+- On remote clients (`GLOW_ROLE_REMOTE`), inspect `ctx.sync == GLOW_SYNC_READY` and mutate asynchronously with `request_set_mark`, `request_set_mark_with_ttl`, or `request_clear_mark` + `poll_result`.
 
 ---
 
 ## Architecture & Repository Layout
 
 ```text
-include/glow/api_v1.h            Versioned public C API (glowGetApiV1 / GlowApiV1)
-src/core/                        Pure C++20 domain logic (colors, nearest-N selection, sync codec, client style schema)
-src/host/                        Authoritative SQLite v3 store (marks + tag_rules), RemovalJournal, commands, packet sync
+include/glow/api_v1.h            Versioned public C API (glowGetApiV1 / GlowApiV1 v1.0 & v1.2+ extensions)
+src/core/                        Pure C++20 domain logic (colors, nearest-N selection, TTL pulse alpha, auto-rules, sync codec, client style)
+src/host/                        Authoritative SQLite v4 store (marks + auto_rules), RemovalJournal, commands, CustomForm UI, packet sync
 src/mod/                         LeviLamina mod entry, native C API export, memory operators
 src-server/                      Server-only runtime module
-src-client/                      Client runtime, /glowstyle store, RenderDragon D3D12 hook & 1x outline pipeline
+src-client/                      Client runtime, /glowstyle store & KeyInputEvent listener, RenderDragon D3D12 hook & 1x outline pipeline
 src-client/render/shaders/       6 HLSL files compiled into 13 SM 6.0 DXIL shaders in GlowShaderBytes.inc
 tools/compile_shaders.ps1        Windows SDK dxc.exe shader compiler
 tools/package.ps1                Deterministic client/server ZIP packager
@@ -169,11 +182,13 @@ clang-cl /nologo /std:c++20 /O2 /W4 /WX /wd4100 /EHsc /Iinclude /Isrc /Isrc-clie
 
 | Area | Status | Recorded Evidence |
 | --- | --- | --- |
-| **v1.1.0 Dual Builds & Offline Tests** | Passed | Compiled server & client Release targets (`xmake` + `clang-cl` C++20, `LeviLamina 26.60.8` SDK) into `Glow-26.60-server-win-x64.zip` (`158,678` B) and `Glow-26.60-client-win-x64.zip` (`494,736` B); verified `glowGetApiV1` export, `/PDBALTPATH:Glow.pdb`, zero embedded local drive paths; compiled 13 DXIL shaders zero `-WX` warnings; passed `test_core_storage_sync.cpp` (colors, SQLite v2->v3 migration, `tag_rules`, `ClientStyleConfig` JSON, journal recovery, sync codec) and `test_d3d12_mask.cpp` on **WARP** and **Hardware GPU** (including `widthScale` `0.5`/`2.0` wide & `haloIntensity` `0.0`/`1.0`/`2.0`). |
-| **LeviLamina `26.60.14` Live Verification** | Passed (`v1.1.0`, BDS `1.26.60.06` <-> Client `1.26.60.05`) | Verified dual-side loading (`Glow: individual actor render hooks 0 0 held item 0`, `Glow registered client command /glowstyle`, `Glow received initial observer snapshot`), `/glow rule set glow_boss ff33cc` + tag auto-outline (`diff=2929`, `magenta=1085`), `/glowstyle width 2.0`, `halo on`, `halo_intensity 1.8`, `dark_edge on` (`diff=20805`, `magenta=2049`) with atomic persistence to `client_style.json`, `/glowstyle reset` + `reload`, rule clear (`magenta=0`), and clean BDS `stop` (`ExitCode 0`). |
+| **v1.2.0 Dual Builds & Offline Tests** | Passed | Compiled server & client Release targets (`xmake` + `clang-cl` C++20, `LeviLamina 26.60.8` SDK) into `Glow-26.60-server-win-x64.zip` (`287,876` B) and `Glow-26.60-client-win-x64.zip` (`593,373` B); verified `glowGetApiV1` export, `/PDBALTPATH:Glow.pdb`, zero embedded local drive paths; compiled 13 DXIL shaders zero `-WX` warnings; passed `test_core_storage_sync.cpp` (TTL, SQLite v2/v3->v4 migration, generalized `auto_rules`, v1.2 `GlowApiV1`, `ClientStyleConfig` hotkeys/enabled JSON, journal recovery, sync codec) and `test_d3d12_mask.cpp` on **WARP** and **Hardware GPU** (including per-owner palette alpha attenuation, `widthScale` `0.5`/`2.0` wide, & `haloIntensity` `0.0`/`1.0`/`2.0`). |
+| **LeviLamina `26.60.14` Live Verification (`v1.2.0`)** | Passed (`v1.2.0`, BDS `1.26.60.06` <-> Client `1.26.60.05`) | Verified dual-side loading, timed outline (`duration 7`: active `diff=3043, magenta=1108`, final-2s pulse window, auto-expiry `magenta=0`), generalized rules (`type=minecraft:skeleton,range=12` `mint=1020` at 5m & `mint=0` at 18m; `type=minecraft:skeleton,hp<=50` `red=0` full HP & `red=1058` damaged), `/glowstyle off` (`magenta=0`), `/glowstyle key G` + physical keypress (`magenta=1141`), `/glowstyle ui` & `F8` hotkey opening native `Glow Client Settings` `CustomForm` (`Outline Width Scale (percent) : 100`, `Halo Intensity (percent) : 100`), and clean BDS `stop` (`ExitCode 0`). |
+| **v1.1.0 Dual Builds & Offline Tests** | Passed | Compiled server & client Release targets (`xmake` + `clang-cl` C++20, `LeviLamina 26.60.8` SDK) into `Glow-26.60-server-win-x64.zip` (`156,611` B CI) and `Glow-26.60-client-win-x64.zip` (`487,909` B CI); verified `glowGetApiV1` export, `/PDBALTPATH:Glow.pdb`, zero embedded local drive paths; compiled 13 DXIL shaders zero `-WX` warnings; passed `test_core_storage_sync.cpp` (colors, SQLite v2->v3 migration, `tag_rules`, `ClientStyleConfig` JSON, journal recovery, sync codec) and `test_d3d12_mask.cpp` on **WARP** and **Hardware GPU** (including `widthScale` `0.5`/`2.0` wide & `haloIntensity` `0.0`/`1.0`/`2.0`). |
+| **LeviLamina `26.60.14` Live Verification (`v1.1.0`)** | Passed (`v1.1.0`, BDS `1.26.60.06` <-> Client `1.26.60.05`) | Verified dual-side loading (`Glow: individual actor render hooks 0 0 held item 0`, `Glow registered client command /glowstyle`, `Glow received initial observer snapshot`), `/glow rule set glow_boss ff33cc` + tag auto-outline (`diff=2929`, `magenta=1085`), `/glowstyle width 2.0`, `halo on`, `halo_intensity 1.8`, `dark_edge on` (`diff=20805`, `magenta=2049`) with atomic persistence to `client_style.json`, `/glowstyle reset` + `reload`, rule clear (`magenta=0`), and clean BDS `stop` (`ExitCode 0`). |
 | **Dedicated Server, Hot Rejoin & Public C API** | Passed (`v1.0.0`, BDS `1.26.60.06` <-> Client `1.26.60.05`) | Verified initial observer snapshot sync (`Glow observer synchronization started` / `Glow received initial observer snapshot`), hot-rejoin recovery after disconnect (`Client snapshot log count=2`), clean BDS `stop` (`ExitCode 0`), and `tests/api_probe/` (`GLOW_ROLE_AUTHORITY` synchronous read/write `LOCAL_PASS`; `GLOW_ROLE_REMOTE` observer isolation `wrongViewerDenied: true`, `REMOTE_OP_PASS`, and `GLOW_DENIED (7)` after `deop` `REMOTE_DEOP_PASS`). |
 | **Live Rendering & Special Entities** | Passed (`v1.0.0`, `1280×720`) | Verified singleplayer (`01`–`18`: multi-color, occlusion, selective clear, 4 style permutations, bit-exact through-wall preservation `maxDelta=0`, armor/handheld dedup, slime/invisibility, first-person exclusion, third-person cape, 32-target cap, SQLite reload, `GlowPoseCheck`), multiplayer hex colors & long-distance chunk reload (`mp_01`–`mp_08`), and `Warden`, `AreaEffectCloud`, `Lightning`, and `OminousItemSpawner` (`sp_01`–`sp_13`; showcase stills in `docs/showcase/`). |
-| **Performance (`2560×1440` Fancy & GPU Timestamps)** | Measured (`v1.0.0` Live + `v1.1.0` Offline GPU) | **Live `2560×1440` Fancy (`v1.0.0`, 32 skeletons, 8× scene MSAA / `1×` outline mask, `PresentMon` `15s` runs)**: `off` (`n=4`) **`311.67 FPS`** (`3.213 ms`, P95 `4.265 ms`, `GPUBusy 1.827 ms`); `line` (`n=2`) **`250.95 FPS`** (`+0.830 ms`); `darkEdge` (`n=2`) **`243.57 FPS`** (`+0.923 ms`); `halo` (`n=2`) **`230.79 FPS`** (`+1.218 ms`); `darkEdge + halo` (`n=2`) **`245.22 FPS`** (`+0.869 ms`).<br>**Offline `2560×1440` GPU Timestamps (`v1.1.0`, NVIDIA GeForce RTX 4060 Laptop GPU, `test_d3d12_mask.cpp`)**: `1 target (darkEdge)` median **`0.059 ms`** (`0.0594 ms`), `32 targets (line)` **`0.082 ms`**, `32 targets (darkEdge)` **`0.083 ms`**, `32 targets (halo)` **`0.097 ms`**, `32 targets (darkEdge + halo)` **`0.097 ms`**. |
+| **Performance (`2560×1440` Fancy & GPU Timestamps)** | Measured (`v1.0.0` Live + `v1.1.0`/`v1.2.0` Offline GPU) | **Live `2560×1440` Fancy (`v1.0.0`, 32 skeletons, 8× scene MSAA / `1×` outline mask, `PresentMon` `15s` runs)**: `off` (`n=4`) **`311.67 FPS`** (`3.213 ms`, P95 `4.265 ms`, `GPUBusy 1.827 ms`); `line` (`n=2`) **`250.95 FPS`** (`+0.830 ms`); `darkEdge` (`n=2`) **`243.57 FPS`** (`+0.923 ms`); `halo` (`n=2`) **`230.79 FPS`** (`+1.218 ms`); `darkEdge + halo` (`n=2`) **`245.22 FPS`** (`+0.869 ms`).<br>**Offline `2560×1440` GPU Timestamps (`v1.1.0`, RTX 4060 Laptop GPU, `test_d3d12_mask.cpp`)**: `1 target (darkEdge)` **`0.059 ms`**, `32 targets (line)` **`0.082 ms`**, `32 targets (darkEdge)` **`0.083 ms`**, `32 targets (halo)` **`0.097 ms`**, `32 targets (darkEdge + halo)` **`0.097 ms`**.<br>**Offline `2560×1440` GPU Timestamps (`v1.2.0`, NVIDIA GeForce RTX 4060 Laptop GPU, `test_d3d12_mask.cpp`)**: `1 target (darkEdge)` median **`0.05632 ms`** (`0.056 ms`), `32 targets (line)` **`0.077824 ms`** (`0.078 ms`), `32 targets (darkEdge)` **`0.073728 ms`** (`0.074 ms`), `32 targets (halo)` **`0.084992 ms`** (`0.085 ms`), `32 targets (darkEdge + halo)` **`0.084992 ms`** (`0.085 ms`). |
 
 ---
 

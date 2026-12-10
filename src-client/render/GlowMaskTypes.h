@@ -4,6 +4,7 @@
 
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -26,10 +27,11 @@ enum class ModelCoverage : uint8_t {
 };
 
 struct OutlineMark {
-    int64_t                 id{};
-    uint64_t                runtimeId{};
-    std::optional<uint32_t> rgb;
-    ModelCoverage           coverage{};
+    int64_t                                       id{};
+    uint64_t                                      runtimeId{};
+    std::optional<uint32_t>                       rgb;
+    ModelCoverage                                 coverage{};
+    std::optional<std::chrono::steady_clock::time_point> localExpiresAt;
 
     bool operator==(OutlineMark const&) const = default;
 };

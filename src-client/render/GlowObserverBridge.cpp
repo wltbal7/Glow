@@ -19,8 +19,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <utility>
 #include <vector>
 
 namespace glow::render {
@@ -30,14 +34,23 @@ void disableDrawCapture();
 
 namespace {
 
+using Clock = std::chrono::steady_clock;
+
 ll::event::ListenerPtr gServerTick;
 ll::event::ListenerPtr gClientTick;
 ll::event::ListenerPtr gWorldStopping;
 ll::event::ListenerPtr gWorldExit;
 
 std::atomic<std::shared_ptr<GlowPlayerKeyV1 const>> gObserver;
+std::mutex                                          gLocalDeadlineMutex;
+std::map<int64_t, std::pair<int64_t, Clock::time_point>> gLocalDeadlines;
 
-void collectCandidates(Level& level, Player const& viewer, core::RuntimeWorldView const& view) {
+void collectCandidates(
+    Level&                                      level,
+    Player const&                               viewer,
+    core::RuntimeWorldView const&               view,
+    std::map<int64_t, Clock::time_point> const& deadlines
+) {
     if (view.marks.empty()) {
         publishMarks({}, view.settings);
         return;
@@ -55,7 +68,10 @@ void collectCandidates(Level& level, Player const& viewer, core::RuntimeWorldVie
         if (actor->isType(ActorType::Slime)) coverage = ModelCoverage::SlimeShell;
         else if (actor->isType(ActorType::Warden)) coverage = ModelCoverage::WardenBody;
         else if (actor->isType(ActorType::AreaEffectCloud)) coverage = ModelCoverage::AreaEffectCloud;
-        marks.push_back({id, runtimeId, color->second.rgb, coverage});
+        const auto                          dIt = deadlines.find(id);
+        std::optional<Clock::time_point>    expiresAt;
+        if (dIt != deadlines.end()) expiresAt = dIt->second;
+        marks.push_back({id, runtimeId, color->second.rgb, coverage, expiresAt});
     }
     std::ranges::sort(marks, {}, &OutlineMark::id);
     publishMarks(std::move(marks), view.settings);
@@ -67,14 +83,32 @@ void collectMarks(ll::event::ServerLevelTickEvent& event) {
                                     ? event.level().getPlayer(mce::UUID{currentObserver->first, currentObserver->second})
                                     : nullptr;
     if (!viewer) {
+        std::lock_guard lock(gLocalDeadlineMutex);
+        gLocalDeadlines.clear();
         publishMarks({});
         return;
     }
-    core::RuntimeWorldView view{host::outlineSettings(), {}};
-    for (auto const& mark : host::resolveMarks(event.level(), *currentObserver, viewer)) {
-        view.marks.emplace(mark.actor, core::RuntimeBinding{mark.runtimeId, core::packRgb(mark.color)});
+    const int64_t                        nowEpoch  = core::nowEpochMs();
+    const auto                           nowSteady = Clock::now();
+    core::RuntimeWorldView               view{host::outlineSettings(), {}};
+    std::map<int64_t, Clock::time_point> deadlines;
+    {
+        std::lock_guard lock(gLocalDeadlineMutex);
+        for (auto const& mark : host::resolveMarks(event.level(), *currentObserver, viewer)) {
+            view.marks.emplace(mark.actor, core::RuntimeBinding{mark.runtimeId, core::packRgb(mark.color)});
+            if (mark.expiresAtMs > 0) {
+                auto it = gLocalDeadlines.find(mark.actor);
+                if (it == gLocalDeadlines.end() || it->second.first != mark.expiresAtMs) {
+                    const auto remMs = std::max<int64_t>(0, mark.expiresAtMs - nowEpoch);
+                    const auto tp    = nowSteady + std::chrono::milliseconds{remMs};
+                    it               = gLocalDeadlines.insert_or_assign(mark.actor, std::pair{mark.expiresAtMs, tp}).first;
+                }
+                deadlines.emplace(mark.actor, it->second.second);
+            }
+        }
+        std::erase_if(gLocalDeadlines, [&](auto const& pair) { return !deadlines.contains(pair.first); });
     }
-    collectCandidates(event.level(), *viewer, view);
+    collectCandidates(event.level(), *viewer, view, deadlines);
 }
 
 void applyMarks(ll::event::ClientLevelTickEvent& event) {
@@ -89,7 +123,7 @@ void applyMarks(ll::event::ClientLevelTickEvent& event) {
         }
         if (!ll::service::getLevel()) {
             const auto view = sync::updateClient(event.level(), *player);
-            if (view) collectCandidates(event.level(), *player, *view);
+            if (view) collectCandidates(event.level(), *player, *view, sync::currentClientDeadlines());
             else publishMarks({});
         }
     } else {
@@ -104,10 +138,18 @@ bool enableOutlineRendering() {
     enableDrawCapture();
     auto& bus      = ll::event::EventBus::getInstance();
     gWorldStopping = bus.emplaceListener<ll::event::ServerStoppingEvent>([](auto&) {
+        {
+            std::lock_guard lock(gLocalDeadlineMutex);
+            gLocalDeadlines.clear();
+        }
         gObserver.store(nullptr);
         publishMarks({});
     });
     gWorldExit = bus.emplaceListener<ll::event::ClientExitLevelEvent>([](auto&) {
+        {
+            std::lock_guard lock(gLocalDeadlineMutex);
+            gLocalDeadlines.clear();
+        }
         gObserver.store(nullptr);
         publishMarks({});
     });
@@ -122,6 +164,10 @@ void disableOutlineRendering() {
     bus.removeListener<ll::event::ServerStoppingEvent>(gWorldStopping);
     bus.removeListener<ll::event::ClientExitLevelEvent>(gWorldExit);
     bus.removeListener<ll::event::ClientLevelTickEvent>(gClientTick);
+    {
+        std::lock_guard lock(gLocalDeadlineMutex);
+        gLocalDeadlines.clear();
+    }
     gObserver.store(nullptr);
     publishMarks({});
     disableDrawCapture();

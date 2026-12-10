@@ -1,3 +1,4 @@
+#include "core/MarkTypes.h"
 #include "render/GlowMaskPass.h"
 #include "render/GlowShaderBytes.inc"
 
@@ -454,6 +455,15 @@ void runCorrectnessSuite(TestDevice& td, char const* label) {
         CHECK(imgHaloZero[180 * W + 136] == wallPixels[180 * W + 136]);
         CHECK(channelSum(imgHaloNormal[180 * W + 136]) > channelSum(imgHaloZero[180 * W + 136]));
         CHECK(channelSum(imgHaloBoost[180 * W + 136]) > channelSum(imgHaloNormal[180 * W + 136]));
+
+        // Per-owner expiry blink alpha quantization in palette bits 25..31 (owner 2 is palette[1])
+        std::array<UINT, 256> pulsePalette{};
+        pulsePalette[1] = glow::core::packPaletteEntry(0x00, 0xFF, 0xFF, 0.45f);
+        auto imgFullLine  = renderAndRead(passFwd, skeletonAndSolid, palette, false, false, false, {2.0f, 0.0f});
+        auto imgPulseLine = renderAndRead(passFwd, skeletonAndSolid, pulsePalette, false, false, false, {2.0f, 0.0f});
+        // At x=139 (1px out from left edge y=180): full opacity > faded pulse > unoutlined wall
+        CHECK(channelSum(imgFullLine[180 * W + 139]) > channelSum(imgPulseLine[180 * W + 139]));
+        CHECK(channelSum(imgPulseLine[180 * W + 139]) > channelSum(wallPixels[180 * W + 139]));
     }
 }
 

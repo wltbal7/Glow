@@ -234,8 +234,13 @@ float4 main(float4 position : SV_Position, nointerpolation uint singleOwner : TE
         const float alpha = saturate(tint + dark * (1.0 - edge));
         if (alpha <= 0.0) discard;
 
+        const uint  alphaBits  = (packed >> 25u) & 127u;
+        const float ownerAlpha = alphaBits != 0u ? (float(alphaBits) / 127.0) : 1.0;
+        const float outAlpha   = alpha * ownerAlpha;
+        if (outAlpha <= 0.0) discard;
+
         const float3 color = float3((packed >> 16u) & 255u, (packed >> 8u) & 255u, packed & 255u) / 255.0;
-        return float4(color * tint / alpha, alpha);
+        return float4(color * tint / alpha, outAlpha);
     }
 
     const Fragment center = readCenter(pixel);
@@ -275,6 +280,11 @@ float4 main(float4 position : SV_Position, nointerpolation uint singleOwner : TE
     const uint packed = Palette[index >> 2u][index & 3u];
     if (!(packed & 0x01000000u)) discard;
 
+    const uint  alphaBits  = (packed >> 25u) & 127u;
+    const float ownerAlpha = alphaBits != 0u ? (float(alphaBits) / 127.0) : 1.0;
+    const float outAlpha   = alpha * ownerAlpha;
+    if (outAlpha <= 0.0) discard;
+
     const float3 color = float3((packed >> 16u) & 255u, (packed >> 8u) & 255u, packed & 255u) / 255.0;
-    return float4(color * tint / alpha, alpha);
+    return float4(color * tint / alpha, outAlpha);
 }

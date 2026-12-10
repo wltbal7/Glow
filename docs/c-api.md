@@ -147,7 +147,7 @@ void tickPollGlowRequest(GlowApiV1 const* api) {
 
 - **All `GlowApiV1` functions must be called on the active world's server/game thread.** Calling from a worker thread or wrong execution context returns `GLOW_WRONG_THREAD`.
 - Do **not** hold pointers across mod reload/unload; re-acquire via `glowGetApiV1()` if needed during mod enable.
-- `set_mark` / `clear_mark` / `get_mark` operate on explicit per-observer/per-target marks stored by Glow. Entity Tag rules configured via `/glow rule` serve as fallbacks when no explicit mark is present for `(viewer, target)`.
+- `set_mark` / `clear_mark` / `get_mark` operate on explicit per-observer/per-target marks stored by Glow. Auto-glow rules configured via `/glow rule` or `set_auto_rule` serve as fallbacks when no explicit mark is present for `(viewer, target)`.
 
 ---
 
@@ -168,3 +168,50 @@ void tickPollGlowRequest(GlowApiV1 const* api) {
 | `GLOW_BUSY` | `10` | Remote pending request queue is temporarily full. |
 | `GLOW_SESSION_LOST` | `11` | Remote session disconnected before confirmation (outcome indeterminate). |
 | `GLOW_TIMEOUT` | `12` | Remote request timed out awaiting authority acknowledgment (outcome indeterminate). |
+
+---
+
+## 8. v1.2+ Backward-Compatible Extensions
+
+Glow `1.2.0` preserves the initial `64`-byte (`GLOW_API_V1_0_MIN_SIZE`) prefix of `GlowApiV1` and appends optional trailing function pointers. Consumers compiled against newer headers must guard trailing fields with `GLOW_API_V1_HAS_FIELD(api, field)`:
+
+```c
+#include "glow/api_v1.h"
+
+void markSkeletonWhenLowHp(GlowApiV1 const* api, GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target) {
+    GlowRgbV1 red = {255, 48, 48};
+
+    if (GLOW_API_V1_HAS_FIELD(api, set_mark_with_ttl)) {
+        /* 5-second timed mark (0 = permanent) */
+        api->set_mark_with_ttl(viewer, target, red, 5000);
+    }
+
+    if (GLOW_API_V1_HAS_FIELD(api, get_mark_info)) {
+        GlowMarkInfoV1 info = {0};
+        if (api->get_mark_info(viewer, target, &info) == GLOW_OK) {
+            /* info.color holds RGB; info.remaining_ms is 0 if permanent */
+        }
+    }
+
+    if (GLOW_API_V1_HAS_FIELD(api, set_auto_rule)) {
+        GlowAutoRuleV1 rule = {0};
+        rule.size           = sizeof(rule);
+        rule.viewer         = (GlowPlayerKeyV1){0, 0}; /* {0, 0} = all observers */
+        rule.entity_type    = "minecraft:skeleton";
+        rule.max_distance   = 12.0f; /* (0, 1024]; 0 disables range filter */
+        rule.max_health_pct = 50;    /* [1, 100]; 0 disables HP filter */
+        rule.color          = red;
+        api->set_auto_rule(&rule);
+    }
+}
+```
+
+### Extended Structs & Functions
+
+- **`GLOW_API_V1_HAS_FIELD(api, field)`**: Evaluates non-zero only when `api != NULL`, `api->version == 1u`, and `api->size >= offsetof(GlowApiV1, field) + sizeof(api->field)`.
+- **`GlowMarkInfoV1`**: `{ GlowRgbV1 color; uint8_t reserved[5]; uint64_t remaining_ms; }` (`remaining_ms == 0` indicates a permanent mark with no expiration).
+- **`GlowAutoRuleV1`**: `{ uint32_t size; uint32_t max_health_pct; GlowPlayerKeyV1 viewer; char const* tag; char const* entity_type; float max_distance; GlowRgbV1 color; uint8_t reserved; }`. Callers must set `size = sizeof(GlowAutoRuleV1)`, `reserved = 0`, and supply at least one non-empty selector (`tag`, `entity_type`, `max_distance > 0`, or `max_health_pct > 0`). Pass `{0, 0}` for `viewer` to target all observers.
+- **`set_mark_with_ttl(viewer, target, color, duration_ms)`**: Sets an authoritative mark expiring after `duration_ms` milliseconds (`0` for permanent).
+- **`get_mark_info(viewer, target, out_info)`**: Reads the mark color and remaining lifetime (`remaining_ms`). Supported on authoritative hosts and for the authenticated `ctx.viewer` on synced remote clients.
+- **`request_set_mark_with_ttl(viewer, target, color, duration_ms, out_request_id)`**: Asynchronous remote client equivalent of `request_set_mark` with millisecond TTL (`0` for permanent), polled via `poll_result`.
+- **`set_auto_rule(rule)` / `clear_auto_rule(rule)`**: Adds/updates or removes an authoritative auto-glow rule stored in SQLite (`schema v4`). Both functions require `GLOW_ROLE_AUTHORITY` (`GLOW_UNSUPPORTED` on remote clients).

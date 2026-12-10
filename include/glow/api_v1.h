@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -36,6 +37,31 @@ typedef struct GlowRgbV1 {
     uint8_t green;
     uint8_t blue;
 } GlowRgbV1;
+
+typedef struct GlowMarkInfoV1 {
+    GlowRgbV1 color;
+    uint8_t   reserved[5];
+    /* Remaining lifetime in milliseconds. 0 indicates a permanent mark with no expiry. */
+    uint64_t  remaining_ms;
+} GlowMarkInfoV1;
+
+typedef struct GlowAutoRuleV1 {
+    /* Must be set to sizeof(GlowAutoRuleV1). */
+    uint32_t        size;
+    /* Maximum HP percentage filter in [1, 100]; 0 disables HP filtering. */
+    uint32_t        max_health_pct;
+    /* Observer player UUID, or {0, 0} for a wildcard rule applying to all observers. */
+    GlowPlayerKeyV1 viewer;
+    /* Optional entity tag name (UTF-8, NULL or "" to omit). */
+    char const*     tag;
+    /* Optional entity type identifier (e.g. "minecraft:skeleton", NULL or "" to omit). */
+    char const*     entity_type;
+    /* Maximum distance in blocks in (0, 1024]; 0 disables range filtering. */
+    float           max_distance;
+    /* Color used for set_auto_rule; ignored by clear_auto_rule. */
+    GlowRgbV1       color;
+    uint8_t         reserved;
+} GlowAutoRuleV1;
 
 enum {
     GLOW_TARGET_ACTOR  = 1,
@@ -76,6 +102,13 @@ enum {
     GLOW_SYNC_READY       = 2
 };
 
+enum {
+    GLOW_API_V1_0_MIN_SIZE = 64u
+};
+
+#define GLOW_API_V1_HAS_FIELD(api, field) \
+    ((api) != NULL && (api)->version == 1u && (api)->size >= (offsetof(GlowApiV1, field) + sizeof((api)->field)))
+
 typedef struct GlowContextV1 {
     uint32_t role;
     uint32_t capabilities;
@@ -98,7 +131,7 @@ typedef struct GlowApiV1 {
      * On a remote client, only queries matching the local authenticated viewer's synced replica are allowed. */
     uint32_t (*get_mark)(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, GlowRgbV1* out_color);
 
-    /* Check api->size before reading fields beyond the V1 prefix. */
+    /* Check api->size before reading fields beyond the V1 prefix (GLOW_API_V1_HAS_FIELD). */
     uint32_t (*get_context)(GlowContextV1* out_context);
 
     /* Asynchronous remote mutations. Returns GLOW_QUEUED and assigns *out_request_id on acceptance.
@@ -111,6 +144,38 @@ typedef struct GlowApiV1 {
      * Returns GLOW_QUEUED while still in flight.
      * Note: GLOW_TIMEOUT or GLOW_SESSION_LOST means outcome is indeterminate; re-sync and read before retrying. */
     uint32_t (*poll_result)(uint64_t request_id, uint32_t* out_status);
+
+    /* --- Glow v1.2+ backward-compatible extensions (guard with GLOW_API_V1_HAS_FIELD) --- */
+
+    /* Sets a mark with an optional TTL in milliseconds (0 = permanent). Authoritative host only. */
+    uint32_t (*set_mark_with_ttl)(
+        GlowPlayerKeyV1 viewer,
+        GlowTargetKeyV1 target,
+        GlowRgbV1       color,
+        uint64_t        duration_ms
+    );
+
+    /* Queries current mark color and remaining TTL in milliseconds (0 = permanent). */
+    uint32_t (*get_mark_info)(
+        GlowPlayerKeyV1 viewer,
+        GlowTargetKeyV1 target,
+        GlowMarkInfoV1* out_info
+    );
+
+    /* Requests setting a mark with an optional TTL (0 = permanent) from a connected remote client. */
+    uint32_t (*request_set_mark_with_ttl)(
+        GlowPlayerKeyV1 viewer,
+        GlowTargetKeyV1 target,
+        GlowRgbV1       color,
+        uint64_t        duration_ms,
+        uint64_t*       out_request_id
+    );
+
+    /* Adds or updates an authoritative auto-glow rule (tag / type / range / hp<=). Authoritative host only. */
+    uint32_t (*set_auto_rule)(GlowAutoRuleV1 const* rule);
+
+    /* Removes a matching authoritative auto-glow rule. Authoritative host only. */
+    uint32_t (*clear_auto_rule)(GlowAutoRuleV1 const* rule);
 } GlowApiV1;
 
 #if defined(_WIN32) && defined(GLOW_EXPORT_API)

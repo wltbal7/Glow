@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions, Ideas & General Discussion
+    url: https://github.com/wltbal7/Glow/discussions
+    about: Ask usage questions, share C API integrations, or propose new features in GitHub Discussions.

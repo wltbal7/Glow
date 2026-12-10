@@ -1,0 +1,41 @@
+name: Game / LeviLamina Version Compatibility Request
+description: Request support or report breakage for a new Minecraft Bedrock or LeviLamina version
+title: "[Version Support]: "
+labels:
+  - compatibility
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template to report incompatibility or request support for a newer Minecraft Bedrock / LeviLamina release.
+  - type: input
+    id: mc_version
+    attributes:
+      label: Target Minecraft Bedrock Version
+      placeholder: e.g. 1.26.70.xx
+    validations:
+      required: true
+  - type: input
+    id: ll_version
+    attributes:
+      label: Target LeviLamina Version
+      placeholder: e.g. 26.70.0
+    validations:
+      required: true
+  - type: dropdown
+    id: side
+    attributes:
+      label: Failing Side
+      options:
+        - Client
+        - Server (BDS)
+        - Both
+    validations:
+      required: true
+  - type: textarea
+    id: symptoms
+    attributes:
+      label: Observed Error / Startup Failure
+      description: Share shader logs, hook diagnostics (e.g., individual actor render hooks), or loader errors.
+    validations:
+      required: true

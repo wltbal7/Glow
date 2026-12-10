@@ -2,6 +2,26 @@
 
 All notable changes to Glow are documented in this file.
 
+## [1.2.0] - 2026-12-11
+
+### Added
+- **Timed Entity Outlines & Final-2s Pulse Animation**:
+  - Extended `/glow set <targets> <color> [players <observers>] [duration <seconds>]` with SQLite-persisted millisecond deadlines, O(1) earliest-expiry server purge scheduling, and automatic observer removal on expiration.
+  - Added client-side 2-second pre-expiry pulse fade (`computeExpiryPulseAlpha`) encoded in HLSL composite bits `25..31` per owner without high-frequency network traffic.
+- **Client Local Toggle, Hotkeys & Graphical Settings UI (`/glowstyle`)**:
+  - Added `/glowstyle on|off|toggle|ui|key <name|none>|ui_key <name|none>` persisted in `mods/Glow/config/client_style.json`.
+  - Added `ll::event::input::KeyInputEvent` bindings (defaults: `F7` to toggle outlines locally with HUD actionbar confirmation; `F8` to open settings UI) active during HUD gameplay without affecting chat or menus.
+  - Added native `ll::form::CustomForm` panel (`Glow Client Settings`) usable directly in both Singleplayer and Glow-enabled BDS Multiplayer without requiring OP permission.
+- **Generalized Auto-Glow Rule Engine (`schema v4`)**:
+  - Extended `/glow rule` with `type`, `tag`, `range <blocks>`, `hp <max_hp>`, `clear_type`, and `clear_all`, supporting composite filters (`tag` + `type` + distance + HP threshold).
+  - Upgraded SQLite persistence to `user_version=4` (`auto_rules` table and `marks.expires_at_ms`) with automatic zero-data-loss migration from v2 and v3 worlds.
+  - Deterministic rule precedence: explicit marks > viewer-scoped rules > global rules > higher specificity > lexicographical rule key.
+- **Backward-Compatible `GlowApiV1` Extensions**:
+  - Preserved `GLOW_API_V1_0_MIN_SIZE` (`64` bytes) and added `GLOW_API_V1_HAS_FIELD(api, field)` feature detection alongside `GlowMarkInfoV1`, `GlowAutoRuleV1`, `set_mark_with_ttl`, `get_mark_info`, `request_set_mark_with_ttl`, `set_auto_rule`, and `clear_auto_rule`.
+- **Community & CI Tooling**:
+  - Added `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `version_support.yml`, `config.yml`) and enabled GitHub Discussions.
+  - Updated CI build & release workflows to log exact packaged ZIP and DLL byte sizes and SHA-256 digests.
+
 ## [1.1.0] - 2026-12-10
 
 ### Added
