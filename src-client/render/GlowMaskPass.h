@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/BlockOutline.h"
+
 #include <d3d12.h>
 #include <wrl/client.h>
 
@@ -15,8 +17,9 @@ DXGI_FORMAT maskCoverageFormat(ID3D12Device& device, DXGI_FORMAT sceneFormat, DX
 /// Works identically for 1x and MSAA scene targets without allocating an MSAA mask or resolve target.
 class GlowMaskPass {
 public:
-    static constexpr uint32_t kMaxOwners    = 254;
-    static constexpr uint32_t kPaletteSlots = 8;
+    static constexpr uint32_t kMaxOwners        = 254;
+    static constexpr uint32_t kPaletteSlots     = 8;
+    static constexpr uint32_t kBlockUploadSlots = kPaletteSlots;
 
     GlowMaskPass() = default;
     ~GlowMaskPass();
@@ -25,6 +28,12 @@ public:
     GlowMaskPass& operator=(GlowMaskPass const&) = delete;
     GlowMaskPass(GlowMaskPass&&) noexcept;
     GlowMaskPass& operator=(GlowMaskPass&&) noexcept;
+
+    struct BlockMaskDraw {
+        UINT stencilRef{};
+        UINT startIndex{};
+        UINT indexCount{};
+    };
 
     HRESULT initialize(
         ID3D12Device&                              device,
@@ -37,7 +46,9 @@ public:
         D3D12_SHADER_BYTECODE                      queueTilesCompute,
         D3D12_SHADER_BYTECODE                      outlineTileVertex,
         std::array<D3D12_SHADER_BYTECODE, 8> const& outlinePixels,
-        DXGI_FORMAT                                coverageFormat = DXGI_FORMAT_UNKNOWN
+        DXGI_FORMAT                                coverageFormat = DXGI_FORMAT_UNKNOWN,
+        D3D12_SHADER_BYTECODE                      blockVertex    = {},
+        D3D12_SHADER_BYTECODE                      blockPixel     = {}
     );
 
     [[nodiscard]] bool ready() const noexcept { return mOutlinePipelines.back().Get() != nullptr; }
@@ -79,7 +90,27 @@ public:
         float                       haloIntensity = 1.0f
     ) const;
 
+    bool drawBlockGroups(
+        ID3D12GraphicsCommandList&          list,
+        ID3D12Device&                       device,
+        std::array<float, 16> const&        viewProj,
+        std::span<core::BlockVertex const>  vertices,
+        std::span<uint32_t const>           indices,
+        std::span<BlockMaskDraw const>      draws
+    ) const;
+
 private:
+    struct BlockUploadSlot {
+        Microsoft::WRL::ComPtr<ID3D12Resource> vb;
+        std::byte*                             vbMapped{};
+        UINT64                                 vbCap{};
+        Microsoft::WRL::ComPtr<ID3D12Resource> ib;
+        std::byte*                             ibMapped{};
+        UINT64                                 ibCap{};
+        Microsoft::WRL::ComPtr<ID3D12Resource> retiredVb;
+        Microsoft::WRL::ComPtr<ID3D12Resource> retiredIb;
+    };
+
     Microsoft::WRL::ComPtr<ID3D12Resource>                mCoverage;
     Microsoft::WRL::ComPtr<ID3D12Resource>                mDepth;
     Microsoft::WRL::ComPtr<ID3D12Resource>                mTiles;
@@ -91,13 +122,17 @@ private:
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>          mRtv;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>          mDsv;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>          mSrv;
-    Microsoft::WRL::ComPtr<ID3D12RootSignature>           mTileRoot;
-    Microsoft::WRL::ComPtr<ID3D12RootSignature>           mQueueTilesRoot;
-    Microsoft::WRL::ComPtr<ID3D12RootSignature>           mOutlineRoot;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState>           mTilePipeline;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState>           mQueueTilesPipeline;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature>              mTileRoot;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature>              mQueueTilesRoot;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature>              mOutlineRoot;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature>              mBlockRoot;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>              mTilePipeline;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>              mQueueTilesPipeline;
     std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, 8> mOutlinePipelines;
-    Microsoft::WRL::ComPtr<ID3D12CommandSignature>        mDrawTiles;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>              mBlockPipeline;
+    mutable std::array<BlockUploadSlot, kBlockUploadSlots>   mBlockSlots;
+    mutable UINT                                             mBlockSlot{};
+    Microsoft::WRL::ComPtr<ID3D12CommandSignature>           mDrawTiles;
     D3D12_CPU_DESCRIPTOR_HANDLE                           mTileTarget{};
     D3D12_GPU_DESCRIPTOR_HANDLE                           mCompositeView{};
     D3D12_GPU_DESCRIPTOR_HANDLE                           mTileInputView{};

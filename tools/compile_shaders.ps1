@@ -24,6 +24,7 @@ New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 $specs = @(
     @{ Name = 'fullscreenTriangleVertex'; File = 'FullscreenTriangleVS.hlsl'; Profile = 'vs_6_0'; Defines = @() },
     @{ Name = 'solidMeshCoveragePixel';   File = 'SolidCoveragePS.hlsl';      Profile = 'ps_6_0'; Defines = @() },
+    @{ Name = 'blockMaskVertex';          File = 'BlockMaskVS.hlsl';          Profile = 'vs_6_0'; Defines = @() },
     @{ Name = 'buildEntityTiles';         File = 'BuildEntityTilesPS.hlsl';   Profile = 'ps_6_0'; Defines = @() },
     @{ Name = 'queueOutlineTiles';        File = 'QueueOutlineTilesCS.hlsl';  Profile = 'cs_6_0'; Defines = @() },
     @{ Name = 'outlineTileVertex';        File = 'OutlineTileVS.hlsl';        Profile = 'vs_6_0'; Defines = @() },

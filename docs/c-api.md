@@ -1,6 +1,6 @@
 # Glow C API Reference (`glow/api_v1.h`)
 
-Glow exports a pure C ABI (`GlowApiV1`) from `Glow.dll` via `glowGetApiV1(void)` so other native LeviLamina mods (on either Dedicated Server or Windows Client) can query and control per-observer entity outlines without linking against Glow's internal C++ classes or shaders.
+Glow exports a pure C ABI (`GlowApiV1`) from `Glow.dll` via `glowGetApiV1(void)` so other native LeviLamina mods (on either Dedicated Server or Windows Client) can query and control per-observer entity and block outlines without linking against Glow's internal C++ classes or shaders.
 
 Header location: [`include/glow/api_v1.h`](../include/glow/api_v1.h)
 
@@ -147,7 +147,7 @@ void tickPollGlowRequest(GlowApiV1 const* api) {
 
 - **All `GlowApiV1` functions must be called on the active world's server/game thread.** Calling from a worker thread or wrong execution context returns `GLOW_WRONG_THREAD`.
 - Do **not** hold pointers across mod reload/unload; re-acquire via `glowGetApiV1()` if needed during mod enable.
-- `set_mark` / `clear_mark` / `get_mark` operate on explicit per-observer/per-target marks stored by Glow. Auto-glow rules configured via `/glow rule` or `set_auto_rule` serve as fallbacks when no explicit mark is present for `(viewer, target)`.
+- `set_mark` / `clear_mark` / `get_mark` operate on explicit per-observer/per-target entity marks stored by Glow, while `set_block_mark` / `clear_block_mark` / `get_block_mark_info` operate on explicit per-observer/per-coordinate block marks. Auto-glow rules configured via `/glow rule` (`set_auto_rule`) or `/glow block rule` (`set_block_auto_rule`) serve as fallbacks when no explicit mark is present.
 
 ---
 
@@ -171,9 +171,9 @@ void tickPollGlowRequest(GlowApiV1 const* api) {
 
 ---
 
-## 8. v1.2+ Backward-Compatible Extensions
+## 8. v1.2+ Backward-Compatible Extensions (Entities & Blocks)
 
-Glow `1.2.0` preserves the initial `64`-byte (`GLOW_API_V1_0_MIN_SIZE`) prefix of `GlowApiV1` and appends optional trailing function pointers. Consumers compiled against newer headers must guard trailing fields with `GLOW_API_V1_HAS_FIELD(api, field)`:
+Glow `1.2.0`+ preserves the initial `64`-byte (`GLOW_API_V1_0_MIN_SIZE`) prefix of `GlowApiV1` and appends optional trailing function pointers for timed entity marks, entity auto-rules, and block outlines. Consumers compiled against newer headers must guard trailing fields with `GLOW_API_V1_HAS_FIELD(api, field)`:
 
 ```c
 #include "glow/api_v1.h"
@@ -203,6 +203,22 @@ void markSkeletonWhenLowHp(GlowApiV1 const* api, GlowPlayerKeyV1 viewer, GlowTar
         rule.color          = red;
         api->set_auto_rule(&rule);
     }
+
+    if (GLOW_API_V1_HAS_FIELD(api, set_block_mark)) {
+        GlowBlockPosV1 pos = {0, 10, 64, 10}; /* dimension: 0=overworld, 1=nether, 2=the_end */
+        GlowRgbV1      gold = {255, 200, 40};
+        api->set_block_mark(viewer, pos, gold, 0);
+    }
+
+    if (GLOW_API_V1_HAS_FIELD(api, set_block_auto_rule)) {
+        GlowBlockAutoRuleV1 blockRule = {0};
+        blockRule.size         = sizeof(blockRule);
+        blockRule.viewer       = (GlowPlayerKeyV1){0, 0}; /* {0, 0} = all observers */
+        blockRule.block_type   = "minecraft:chest";
+        blockRule.max_distance = 16.0f; /* (0, 48]; 0 uses default 16 on set */
+        blockRule.color        = (GlowRgbV1){0, 229, 255};
+        api->set_block_auto_rule(&blockRule);
+    }
 }
 ```
 
@@ -211,7 +227,14 @@ void markSkeletonWhenLowHp(GlowApiV1 const* api, GlowPlayerKeyV1 viewer, GlowTar
 - **`GLOW_API_V1_HAS_FIELD(api, field)`**: Evaluates non-zero only when `api != NULL`, `api->version == 1u`, and `api->size >= offsetof(GlowApiV1, field) + sizeof(api->field)`.
 - **`GlowMarkInfoV1`**: `{ GlowRgbV1 color; uint8_t reserved[5]; uint64_t remaining_ms; }` (`remaining_ms == 0` indicates a permanent mark with no expiration).
 - **`GlowAutoRuleV1`**: `{ uint32_t size; uint32_t max_health_pct; GlowPlayerKeyV1 viewer; char const* tag; char const* entity_type; float max_distance; GlowRgbV1 color; uint8_t reserved; }`. Callers must set `size = sizeof(GlowAutoRuleV1)`, `reserved = 0`, and supply at least one non-empty selector (`tag`, `entity_type`, `max_distance > 0`, or `max_health_pct > 0`). Pass `{0, 0}` for `viewer` to target all observers.
-- **`set_mark_with_ttl(viewer, target, color, duration_ms)`**: Sets an authoritative mark expiring after `duration_ms` milliseconds (`0` for permanent).
-- **`get_mark_info(viewer, target, out_info)`**: Reads the mark color and remaining lifetime (`remaining_ms`). Supported on authoritative hosts and for the authenticated `ctx.viewer` on synced remote clients.
+- **`GlowBlockPosV1`**: `{ int32_t dimension; int32_t x; int32_t y; int32_t z; }` where `dimension` uses `0 = overworld`, `1 = nether`, `2 = the_end`.
+- **`GlowBlockAutoRuleV1`**: `{ uint32_t size; uint32_t reserved; GlowPlayerKeyV1 viewer; char const* block_type; float max_distance; GlowRgbV1 color; uint8_t reserved_pad; }`. Callers must set `size = sizeof(GlowBlockAutoRuleV1)`, `reserved = 0`, `reserved_pad = 0`, and a non-empty `block_type` (e.g. `"minecraft:chest"` or `"diamond_ore"`). `max_distance` is in `(0, 48]`; `0` selects the default `16`-block radius on `set_block_auto_rule` or matches all radii for `block_type` on `clear_block_auto_rule`. Pass `{0, 0}` for `viewer` to target all observers.
+- **`set_mark_with_ttl(viewer, target, color, duration_ms)`**: Sets an authoritative entity mark expiring after `duration_ms` milliseconds (`0` for permanent).
+- **`get_mark_info(viewer, target, out_info)`**: Reads an entity mark color and remaining lifetime (`remaining_ms`). Supported on authoritative hosts and for the authenticated `ctx.viewer` on synced remote clients.
 - **`request_set_mark_with_ttl(viewer, target, color, duration_ms, out_request_id)`**: Asynchronous remote client equivalent of `request_set_mark` with millisecond TTL (`0` for permanent), polled via `poll_result`.
-- **`set_auto_rule(rule)` / `clear_auto_rule(rule)`**: Adds/updates or removes an authoritative auto-glow rule stored in SQLite (`schema v4`). Both functions require `GLOW_ROLE_AUTHORITY` (`GLOW_UNSUPPORTED` on remote clients).
+- **`set_auto_rule(rule)` / `clear_auto_rule(rule)`**: Adds/updates or removes an authoritative entity auto-glow rule stored in SQLite (`schema v5`). Both functions require `GLOW_ROLE_AUTHORITY` (`GLOW_UNSUPPORTED` on remote clients).
+- **`set_block_mark(viewer, pos, color, duration_ms)`**: Sets an authoritative block outline mark at `pos` with optional millisecond TTL (`0` for permanent). Requires `GLOW_ROLE_AUTHORITY`.
+- **`clear_block_mark(viewer, pos)`**: Clears an explicit block outline mark at `pos` for `viewer`. Requires `GLOW_ROLE_AUTHORITY`.
+- **`get_block_mark_info(viewer, pos, out_info)`**: Reads the active resolved block outline mark color and remaining lifetime (`remaining_ms`) at `pos`. Supported on authoritative hosts and for the authenticated `ctx.viewer` on synced remote clients (respecting explicit marks and block auto-rules).
+- **`request_set_block_mark(viewer, pos, color, duration_ms, out_request_id)` / `request_clear_block_mark(viewer, pos, out_request_id)`**: Asynchronous remote client block outline mutations (`GameDirectors` permission required server-side), polled via `poll_result`.
+- **`set_block_auto_rule(rule)` / `clear_block_auto_rule(rule)`**: Adds/updates or removes an authoritative block auto-glow rule (`block_type` + `max_distance` up to `48` blocks) stored in SQLite (`schema v5`). Requires `GLOW_ROLE_AUTHORITY` (`GLOW_UNSUPPORTED` on remote clients).

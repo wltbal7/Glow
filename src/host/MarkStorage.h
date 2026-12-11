@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/BlockOutline.h"
 #include "core/MarkTypes.h"
 #include "host/RemovalJournal.h"
 
@@ -12,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace glow::host {
@@ -42,6 +44,20 @@ public:
         [[nodiscard]] bool empty() const noexcept { return viewerRules.empty() && globalRules.empty(); }
     };
 
+    struct BlockAutoRuleEntry {
+        std::string             ruleKey;
+        core::BlockAutoRuleSpec spec;
+        GlowRgbV1               color{};
+    };
+
+    struct BlockAutoRuleSnapshot {
+        std::vector<BlockAutoRuleEntry> viewerRules;
+        std::vector<BlockAutoRuleEntry> globalRules;
+        float                           maxRadius{0.0f};
+
+        [[nodiscard]] bool empty() const noexcept { return viewerRules.empty() && globalRules.empty(); }
+    };
+
     struct TagRuleSnapshot {
         std::map<std::string, GlowRgbV1> viewerRules;
         std::map<std::string, GlowRgbV1> globalRules;
@@ -63,8 +79,13 @@ public:
     [[nodiscard]] std::filesystem::path const& folder() const noexcept { return mFolder; }
     [[nodiscard]] core::OutlineSettings const& settings() const noexcept { return mSettings; }
     [[nodiscard]] uint64_t                    revision() const noexcept { return mRevision; }
+    [[nodiscard]] uint64_t                    blockRevision() const noexcept { return mBlockRevision; }
     [[nodiscard]] bool                        hasAutoRules() const noexcept { return !mAutoRulesByViewer.empty(); }
     [[nodiscard]] bool                        hasTagRules() const noexcept { return hasAutoRules(); }
+    [[nodiscard]] bool                        hasBlockAutoRules() const noexcept { return !mBlockAutoRulesByViewer.empty(); }
+    [[nodiscard]] bool                        hasAnyBlockMarksAt(core::BlockCoordKey const& pos) const noexcept {
+        return mBlockMarksByPos.contains(pos);
+    }
 
     uint32_t mutateMarks(
         std::span<core::MarkKey const> rows,
@@ -134,6 +155,58 @@ public:
         std::span<std::string const> actorTags
     );
 
+    uint32_t mutateBlockMarks(
+        std::span<core::BlockMarkKey const> rows,
+        std::optional<GlowRgbV1>            color,
+        size_t*                             changed     = nullptr,
+        int64_t                             expiresAtMs = 0
+    );
+    uint32_t clearBlockMarksAtPos(core::BlockCoordKey const& pos, size_t* changed = nullptr);
+    uint32_t clearBlockMarksInArea(
+        std::span<GlowPlayerKeyV1 const> viewers,
+        core::BlockCoordKey const&       minPos,
+        core::BlockCoordKey const&       maxPos,
+        size_t*                          changed = nullptr
+    );
+    uint32_t clearAllBlockMarks(
+        std::span<GlowPlayerKeyV1 const> viewers,
+        size_t*                          changed = nullptr
+    );
+    uint32_t readBlockMarkInfo(
+        GlowPlayerKeyV1            viewer,
+        core::BlockCoordKey const& pos,
+        GlowMarkInfoV1*            output,
+        int64_t                    nowEpochMs = core::nowEpochMs()
+    ) const;
+    size_t purgeExpiredBlockMarks(int64_t nowEpochMs = core::nowEpochMs());
+
+    uint32_t mutateBlockAutoRules(
+        std::span<core::BlockAutoRuleKey const> rows,
+        std::optional<GlowRgbV1>                color,
+        size_t*                                 changed = nullptr
+    );
+    uint32_t clearBlockAutoRulesByType(
+        std::optional<GlowPlayerKeyV1> viewer,
+        std::string_view               normalizedBlockType,
+        size_t*                        changed = nullptr
+    );
+    uint32_t clearAllBlockAutoRules(
+        std::span<GlowPlayerKeyV1 const> viewers,
+        size_t*                          changed = nullptr
+    );
+
+    std::optional<std::vector<core::StoredBlockMark>> loadViewerBlockMarks(
+        GlowPlayerKeyV1 viewer,
+        int64_t         nowEpochMs = core::nowEpochMs()
+    ) const;
+    std::optional<std::vector<core::StoredBlockAutoRule>> loadAllBlockAutoRules() const;
+    BlockAutoRuleSnapshot                                 snapshotBlockAutoRules(GlowPlayerKeyV1 viewer) const;
+    static std::optional<GlowRgbV1> matchBlockAutoRuleSnapshot(
+        BlockAutoRuleSnapshot const& snapshot,
+        std::string_view             normalizedBlockType,
+        double                       distanceSq
+    );
+
     bool updateSettings(core::OutlineSettings updated);
 
     /// Erases marks for a permanently removed non-player actor, falling back to journals if locked/cold.
@@ -151,7 +224,9 @@ private:
 
     bool reloadIndexFromDb();
     void retryRemovalsInternal();
+    void reloadBlockPosIndexLocked();
     void recomputeNextExpiryLocked() noexcept;
+    void recomputeNextBlockExpiryLocked() noexcept;
 
     Database                              mDb;
     RemovalJournal                        mRemovalJournal;
@@ -160,12 +235,19 @@ private:
     std::filesystem::path                 mFolder;
     std::chrono::steady_clock::time_point mNextAttempt{};
     uint64_t                              mRevision{1};
+    uint64_t                              mBlockRevision{1};
     int64_t                               mNextExpiryMs{0};
+    int64_t                               mNextBlockExpiryMs{0};
 
-    using ViewerMap   = std::map<core::TargetIdentity, MarkEntry>;
-    using AutoRuleMap = std::map<std::string, AutoRuleEntry>;
-    std::map<core::ViewerIdentity, ViewerMap>   mMarksByViewer;
-    std::map<core::ViewerIdentity, AutoRuleMap> mAutoRulesByViewer;
+    using ViewerMap        = std::map<core::TargetIdentity, MarkEntry>;
+    using AutoRuleMap      = std::map<std::string, AutoRuleEntry>;
+    using BlockViewerMap   = std::map<core::BlockCoordKey, MarkEntry>;
+    using BlockAutoRuleMap = std::map<std::string, BlockAutoRuleEntry>;
+    std::map<core::ViewerIdentity, ViewerMap>        mMarksByViewer;
+    std::map<core::ViewerIdentity, AutoRuleMap>      mAutoRulesByViewer;
+    std::map<core::ViewerIdentity, BlockViewerMap>   mBlockMarksByViewer;
+    std::map<core::ViewerIdentity, BlockAutoRuleMap> mBlockAutoRulesByViewer;
+    std::unordered_map<core::BlockCoordKey, std::vector<core::ViewerIdentity>, core::BlockCoordHash> mBlockMarksByPos;
 };
 
 } // namespace glow::host

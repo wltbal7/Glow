@@ -40,6 +40,29 @@ uint32_t requestClear(GlowPlayerKeyV1 viewer, GlowTargetKeyV1 target, uint64_t* 
     return glow::sync::requestRemoteMark({viewer, target}, std::nullopt, id);
 }
 
+uint32_t clearBlockMark(GlowPlayerKeyV1 viewer, GlowBlockPosV1 pos) {
+    return glow::host::clearBlockMark(viewer, pos);
+}
+
+uint32_t getBlockMarkInfo(GlowPlayerKeyV1 viewer, GlowBlockPosV1 pos, GlowMarkInfoV1* output) {
+    const auto status = glow::host::readBlockMarkInfo(viewer, pos, output);
+    return status == GLOW_NO_WORLD ? glow::sync::readRemoteBlockMarkInfo(viewer, pos, output) : status;
+}
+
+uint32_t requestSetBlock(
+    GlowPlayerKeyV1 viewer,
+    GlowBlockPosV1  pos,
+    GlowRgbV1       color,
+    uint64_t        durationMs,
+    uint64_t*       id
+) {
+    return glow::sync::requestRemoteBlockMark(viewer, pos, color, durationMs, id);
+}
+
+uint32_t requestClearBlock(GlowPlayerKeyV1 viewer, GlowBlockPosV1 pos, uint64_t* id) {
+    return glow::sync::requestRemoteBlockMark(viewer, pos, std::nullopt, 0, id);
+}
+
 } // namespace
 
 extern "C" GlowApiV1 const* glowGetApiV1(void) {
@@ -57,7 +80,14 @@ extern "C" GlowApiV1 const* glowGetApiV1(void) {
         &getMarkInfo,
         &requestSetWithTtl,
         &glow::host::setAutoRule,
-        &glow::host::clearAutoRule
+        &glow::host::clearAutoRule,
+        &glow::host::setBlockMark,
+        &clearBlockMark,
+        &getBlockMarkInfo,
+        &requestSetBlock,
+        &requestClearBlock,
+        &glow::host::setBlockAutoRule,
+        &glow::host::clearBlockAutoRule
     };
     return &api;
 }

@@ -176,6 +176,129 @@ HRESULT createOutlineCompositePipeline(
     return device.CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&state));
 }
 
+HRESULT createBlockMaskPipeline(
+    ID3D12Device&                                 device,
+    DXGI_FORMAT                                   coverageFormat,
+    bool                                          reverseDepth,
+    D3D12_SHADER_BYTECODE                         blockVertex,
+    D3D12_SHADER_BYTECODE                         blockPixel,
+    Microsoft::WRL::ComPtr<ID3D12RootSignature>&  root,
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>&  pipeline
+) {
+    D3D12_ROOT_PARAMETER param{};
+    param.ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    param.Constants.ShaderRegister = 0;
+    param.Constants.RegisterSpace  = 0;
+    param.Constants.Num32BitValues = 16;
+    param.ShaderVisibility         = D3D12_SHADER_VISIBILITY_VERTEX;
+
+    D3D12_ROOT_SIGNATURE_DESC sigDesc{};
+    sigDesc.NumParameters = 1;
+    sigDesc.pParameters   = &param;
+    sigDesc.Flags         = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+                          | D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+                          | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+                          | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
+
+    Microsoft::WRL::ComPtr<ID3DBlob> serialized;
+    auto hr = D3D12SerializeRootSignature(&sigDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr);
+    if (FAILED(hr)) return hr;
+    hr = device.CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(&root));
+    if (FAILED(hr)) return hr;
+
+    const D3D12_INPUT_ELEMENT_DESC inputLayout{
+        "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0
+    };
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+    pso.pRootSignature = root.Get();
+    pso.VS             = blockVertex;
+    pso.PS             = blockPixel;
+    pso.InputLayout    = {&inputLayout, 1};
+    pso.BlendState.AlphaToCoverageEnable        = FALSE;
+    pso.BlendState.IndependentBlendEnable       = FALSE;
+    auto& blend                                 = pso.BlendState.RenderTarget[0];
+    blend.BlendEnable                           = FALSE;
+    blend.LogicOpEnable                         = FALSE;
+    blend.LogicOp                               = D3D12_LOGIC_OP_NOOP;
+    blend.RenderTargetWriteMask                 = D3D12_COLOR_WRITE_ENABLE_ALPHA;
+    pso.SampleMask                              = UINT_MAX;
+    pso.RasterizerState.FillMode                = D3D12_FILL_MODE_SOLID;
+    pso.RasterizerState.CullMode                = D3D12_CULL_MODE_NONE;
+    pso.RasterizerState.FrontCounterClockwise   = FALSE;
+    pso.RasterizerState.DepthBias               = D3D12_DEFAULT_DEPTH_BIAS;
+    pso.RasterizerState.DepthBiasClamp          = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
+    pso.RasterizerState.SlopeScaledDepthBias    = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
+    pso.RasterizerState.DepthClipEnable         = TRUE;
+    pso.RasterizerState.MultisampleEnable       = FALSE;
+    pso.RasterizerState.AntialiasedLineEnable   = FALSE;
+    pso.RasterizerState.ForcedSampleCount       = 0;
+    pso.RasterizerState.ConservativeRaster      = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+    pso.DepthStencilState.DepthEnable           = TRUE;
+    pso.DepthStencilState.DepthWriteMask        = D3D12_DEPTH_WRITE_MASK_ALL;
+    pso.DepthStencilState.DepthFunc =
+        reverseDepth ? D3D12_COMPARISON_FUNC_GREATER_EQUAL : D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    pso.DepthStencilState.StencilEnable         = TRUE;
+    pso.DepthStencilState.StencilReadMask       = D3D12_DEFAULT_STENCIL_READ_MASK;
+    pso.DepthStencilState.StencilWriteMask      = D3D12_DEFAULT_STENCIL_WRITE_MASK;
+    pso.DepthStencilState.FrontFace = pso.DepthStencilState.BackFace = {
+        D3D12_STENCIL_OP_KEEP,
+        D3D12_STENCIL_OP_KEEP,
+        D3D12_STENCIL_OP_REPLACE,
+        D3D12_COMPARISON_FUNC_ALWAYS
+    };
+    pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso.NumRenderTargets      = 1;
+    pso.RTVFormats[0]         = coverageFormat;
+    pso.DSVFormat             = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    pso.SampleDesc            = {1, 0};
+    return device.CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pipeline));
+}
+
+bool ensureBlockUploadBuffer(
+    ID3D12Device&                           device,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& buffer,
+    std::byte*&                             mapped,
+    UINT64&                                 capacity,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& retired,
+    UINT64                                  requiredBytes
+) {
+    if (requiredBytes <= capacity && buffer && mapped) return true;
+    const UINT64 allocBytes = (std::max)(requiredBytes, (std::max)(capacity * 2ull, UINT64{65536}));
+    if (buffer && mapped) {
+        const D3D12_RANGE noWrite{};
+        buffer->Unmap(0, &noWrite);
+        mapped = nullptr;
+    }
+    retired = std::move(buffer);
+    buffer.Reset();
+    capacity = 0;
+
+    const D3D12_HEAP_PROPERTIES heap{
+        D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1
+    };
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width            = allocBytes;
+    desc.Height           = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels        = 1;
+    desc.SampleDesc       = {1, 0};
+    desc.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    Microsoft::WRL::ComPtr<ID3D12Resource> created;
+    if (FAILED(device.CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&created)
+        ))) {
+        return false;
+    }
+    void*             ptr{};
+    const D3D12_RANGE noRead{};
+    if (FAILED(created->Map(0, &noRead, &ptr)) || !ptr) return false;
+    buffer   = std::move(created);
+    mapped   = static_cast<std::byte*>(ptr);
+    capacity = allocBytes;
+    return true;
+}
+
 } // namespace
 
 GlowMaskPass::~GlowMaskPass() {
@@ -183,6 +306,17 @@ GlowMaskPass::~GlowMaskPass() {
         D3D12_RANGE noWrite{};
         mPaletteUpload->Unmap(0, &noWrite);
         mPaletteMapped = nullptr;
+    }
+    for (auto& slot : mBlockSlots) {
+        const D3D12_RANGE noWrite{};
+        if (slot.vb && slot.vbMapped) {
+            slot.vb->Unmap(0, &noWrite);
+            slot.vbMapped = nullptr;
+        }
+        if (slot.ib && slot.ibMapped) {
+            slot.ib->Unmap(0, &noWrite);
+            slot.ibMapped = nullptr;
+        }
     }
 }
 
@@ -201,15 +335,26 @@ GlowMaskPass::GlowMaskPass(GlowMaskPass&& other) noexcept
   mTileRoot(std::move(other.mTileRoot)),
   mQueueTilesRoot(std::move(other.mQueueTilesRoot)),
   mOutlineRoot(std::move(other.mOutlineRoot)),
+  mBlockRoot(std::move(other.mBlockRoot)),
   mTilePipeline(std::move(other.mTilePipeline)),
   mQueueTilesPipeline(std::move(other.mQueueTilesPipeline)),
   mOutlinePipelines(std::move(other.mOutlinePipelines)),
+  mBlockPipeline(std::move(other.mBlockPipeline)),
+  mBlockSlots(std::move(other.mBlockSlots)),
+  mBlockSlot(std::exchange(other.mBlockSlot, 0u)),
   mDrawTiles(std::move(other.mDrawTiles)),
   mTileTarget(std::exchange(other.mTileTarget, D3D12_CPU_DESCRIPTOR_HANDLE{})),
   mCompositeView(std::exchange(other.mCompositeView, D3D12_GPU_DESCRIPTOR_HANDLE{})),
   mTileInputView(std::exchange(other.mTileInputView, D3D12_GPU_DESCRIPTOR_HANDLE{})),
   mTileMapView(std::exchange(other.mTileMapView, D3D12_GPU_DESCRIPTOR_HANDLE{})),
-  mDescription(other.mDescription) {}
+  mDescription(other.mDescription) {
+    for (auto& slot : other.mBlockSlots) {
+        slot.vbMapped = nullptr;
+        slot.vbCap    = 0;
+        slot.ibMapped = nullptr;
+        slot.ibCap    = 0;
+    }
+}
 
 GlowMaskPass& GlowMaskPass::operator=(GlowMaskPass&& other) noexcept {
     if (this == &other) return *this;
@@ -217,6 +362,17 @@ GlowMaskPass& GlowMaskPass::operator=(GlowMaskPass&& other) noexcept {
         D3D12_RANGE noWrite{};
         mPaletteUpload->Unmap(0, &noWrite);
         mPaletteMapped = nullptr;
+    }
+    for (auto& slot : mBlockSlots) {
+        const D3D12_RANGE noWrite{};
+        if (slot.vb && slot.vbMapped) {
+            slot.vb->Unmap(0, &noWrite);
+            slot.vbMapped = nullptr;
+        }
+        if (slot.ib && slot.ibMapped) {
+            slot.ib->Unmap(0, &noWrite);
+            slot.ibMapped = nullptr;
+        }
     }
     mCoverage           = std::move(other.mCoverage);
     mDepth              = std::move(other.mDepth);
@@ -232,15 +388,25 @@ GlowMaskPass& GlowMaskPass::operator=(GlowMaskPass&& other) noexcept {
     mTileRoot           = std::move(other.mTileRoot);
     mQueueTilesRoot     = std::move(other.mQueueTilesRoot);
     mOutlineRoot        = std::move(other.mOutlineRoot);
+    mBlockRoot          = std::move(other.mBlockRoot);
     mTilePipeline       = std::move(other.mTilePipeline);
     mQueueTilesPipeline = std::move(other.mQueueTilesPipeline);
     mOutlinePipelines   = std::move(other.mOutlinePipelines);
+    mBlockPipeline      = std::move(other.mBlockPipeline);
+    mBlockSlots         = std::move(other.mBlockSlots);
+    mBlockSlot          = std::exchange(other.mBlockSlot, 0u);
     mDrawTiles          = std::move(other.mDrawTiles);
     mTileTarget         = std::exchange(other.mTileTarget, D3D12_CPU_DESCRIPTOR_HANDLE{});
     mCompositeView      = std::exchange(other.mCompositeView, D3D12_GPU_DESCRIPTOR_HANDLE{});
     mTileInputView      = std::exchange(other.mTileInputView, D3D12_GPU_DESCRIPTOR_HANDLE{});
     mTileMapView        = std::exchange(other.mTileMapView, D3D12_GPU_DESCRIPTOR_HANDLE{});
     mDescription        = other.mDescription;
+    for (auto& slot : other.mBlockSlots) {
+        slot.vbMapped = nullptr;
+        slot.vbCap    = 0;
+        slot.ibMapped = nullptr;
+        slot.ibCap    = 0;
+    }
     return *this;
 }
 
@@ -278,7 +444,9 @@ HRESULT GlowMaskPass::initialize(
     D3D12_SHADER_BYTECODE                       queueTilesCompute,
     D3D12_SHADER_BYTECODE                       outlineTileVertex,
     std::array<D3D12_SHADER_BYTECODE, 8> const& outlinePixels,
-    DXGI_FORMAT                                 coverageFormat
+    DXGI_FORMAT                                 coverageFormat,
+    D3D12_SHADER_BYTECODE                       blockVertex,
+    D3D12_SHADER_BYTECODE                       blockPixel
 ) {
     if (width == 0 || height == 0 || ready()) return E_INVALIDARG;
 
@@ -400,6 +568,19 @@ HRESULT GlowMaskPass::initialize(
     if (FAILED(hr)) return hr;
     hr = device.CreateDescriptorHeap(&srvInfo, IID_PPV_ARGS(&mSrv));
     if (FAILED(hr)) return hr;
+
+    if (blockVertex.pShaderBytecode && blockPixel.pShaderBytecode) {
+        hr = createBlockMaskPipeline(
+            device,
+            coverage.Format,
+            reverseDepth,
+            blockVertex,
+            blockPixel,
+            mBlockRoot,
+            mBlockPipeline
+        );
+        if (FAILED(hr)) return hr;
+    }
 
     const auto covTarget = mRtv->GetCPUDescriptorHandleForHeapStart();
     const auto rtvStride = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -588,6 +769,62 @@ void GlowMaskPass::composite(
     list.SetGraphicsRootShaderResourceView(3, mWorklist->GetGPUVirtualAddress());
     list.SetGraphicsRoot32BitConstants(4, 2, surfaceSize, 0);
     list.ExecuteIndirect(mDrawTiles.Get(), 1, mWorklist.Get(), 0, nullptr, 0);
+}
+
+bool GlowMaskPass::drawBlockGroups(
+    ID3D12GraphicsCommandList&          list,
+    ID3D12Device&                       device,
+    std::array<float, 16> const&        viewProj,
+    std::span<core::BlockVertex const>  vertices,
+    std::span<uint32_t const>           indices,
+    std::span<BlockMaskDraw const>      draws
+) const {
+    if (!ready() || !mBlockPipeline || !mBlockRoot || vertices.empty() || indices.empty() || draws.empty()) {
+        return false;
+    }
+    const UINT64 vbBytes = vertices.size_bytes();
+    const UINT64 ibBytes = indices.size_bytes();
+    if (vbBytes == 0 || ibBytes == 0 || vbBytes > UINT_MAX || ibBytes > UINT_MAX) {
+        return false;
+    }
+
+    auto& slot = mBlockSlots[mBlockSlot];
+    mBlockSlot = (mBlockSlot + 1u) % kBlockUploadSlots;
+    slot.retiredVb.Reset();
+    slot.retiredIb.Reset();
+    if (!ensureBlockUploadBuffer(device, slot.vb, slot.vbMapped, slot.vbCap, slot.retiredVb, vbBytes)) return false;
+    if (!ensureBlockUploadBuffer(device, slot.ib, slot.ibMapped, slot.ibCap, slot.retiredIb, ibBytes)) return false;
+
+    std::memcpy(slot.vbMapped, vertices.data(), static_cast<size_t>(vbBytes));
+    std::memcpy(slot.ibMapped, indices.data(), static_cast<size_t>(ibBytes));
+
+    const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(width()), static_cast<float>(height()), 0.0f, 1.0f};
+    const D3D12_RECT     scissor{0, 0, static_cast<LONG>(width()), static_cast<LONG>(height())};
+    const auto           target = mRtv->GetCPUDescriptorHandleForHeapStart();
+    const auto           depth  = mDsv->GetCPUDescriptorHandleForHeapStart();
+    list.RSSetViewports(1, &viewport);
+    list.RSSetScissorRects(1, &scissor);
+    list.OMSetRenderTargets(1, &target, FALSE, &depth);
+    list.SetPipelineState(mBlockPipeline.Get());
+    list.SetGraphicsRootSignature(mBlockRoot.Get());
+    list.SetGraphicsRoot32BitConstants(0, 16, viewProj.data(), 0);
+    list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    const D3D12_VERTEX_BUFFER_VIEW vbv{
+        slot.vb->GetGPUVirtualAddress(), static_cast<UINT>(vbBytes), sizeof(core::BlockVertex)
+    };
+    const D3D12_INDEX_BUFFER_VIEW ibv{
+        slot.ib->GetGPUVirtualAddress(), static_cast<UINT>(ibBytes), DXGI_FORMAT_R32_UINT
+    };
+    list.IASetVertexBuffers(0, 1, &vbv);
+    list.IASetIndexBuffer(&ibv);
+
+    for (auto const& d : draws) {
+        if (d.indexCount == 0 || d.stencilRef == 0) continue;
+        list.OMSetStencilRef(d.stencilRef);
+        list.DrawIndexedInstanced(d.indexCount, 1, d.startIndex, 0, 0);
+    }
+    return true;
 }
 
 } // namespace glow::render

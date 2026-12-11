@@ -15,6 +15,7 @@
 #include "mc/world/actor/Actor.h"
 #include "mc/world/actor/ActorType.h"
 #include "mc/world/level/Level.h"
+#include "mc/world/level/dimension/DimensionType.h"
 #include "render/GlowMaskTypes.h"
 
 #include <algorithm>
@@ -41,9 +42,10 @@ ll::event::ListenerPtr gClientTick;
 ll::event::ListenerPtr gWorldStopping;
 ll::event::ListenerPtr gWorldExit;
 
-std::atomic<std::shared_ptr<GlowPlayerKeyV1 const>> gObserver;
-std::mutex                                          gLocalDeadlineMutex;
-std::map<int64_t, std::pair<int64_t, Clock::time_point>> gLocalDeadlines;
+std::atomic<std::shared_ptr<GlowPlayerKeyV1 const>>               gObserver;
+std::mutex                                                        gLocalDeadlineMutex;
+std::map<int64_t, std::pair<int64_t, Clock::time_point>>          gLocalDeadlines;
+std::map<core::BlockCoordKey, std::pair<int64_t, Clock::time_point>> gLocalBlockDeadlines;
 
 void collectCandidates(
     Level&                                      level,
@@ -85,7 +87,9 @@ void collectMarks(ll::event::ServerLevelTickEvent& event) {
     if (!viewer) {
         std::lock_guard lock(gLocalDeadlineMutex);
         gLocalDeadlines.clear();
+        gLocalBlockDeadlines.clear();
         publishMarks({});
+        publishBlockMarks({});
         return;
     }
     const int64_t                        nowEpoch  = core::nowEpochMs();
@@ -109,6 +113,31 @@ void collectMarks(ll::event::ServerLevelTickEvent& event) {
         std::erase_if(gLocalDeadlines, [&](auto const& pair) { return !deadlines.contains(pair.first); });
     }
     collectCandidates(event.level(), *viewer, view, deadlines);
+
+    const int32_t                 viewerDim = static_cast<int32_t>(viewer->getDimensionId());
+    std::vector<BlockOutlineMark> blockMarks;
+    {
+        std::lock_guard lock(gLocalDeadlineMutex);
+        for (auto const& mark : host::resolveBlockMarks(event.level(), *currentObserver, viewer)) {
+            if (mark.pos.dimension != viewerDim) continue;
+            std::optional<Clock::time_point> expiresAt;
+            if (mark.expiresAtMs > 0) {
+                auto it = gLocalBlockDeadlines.find(mark.pos);
+                if (it == gLocalBlockDeadlines.end() || it->second.first != mark.expiresAtMs) {
+                    const auto remMs = std::max<int64_t>(0, mark.expiresAtMs - nowEpoch);
+                    const auto tp    = nowSteady + std::chrono::milliseconds{remMs};
+                    it = gLocalBlockDeadlines.insert_or_assign(mark.pos, std::pair{mark.expiresAtMs, tp}).first;
+                }
+                expiresAt = it->second.second;
+            }
+            blockMarks.push_back({mark.pos, core::packRgb(mark.color), expiresAt});
+        }
+        std::ranges::sort(blockMarks, {}, &BlockOutlineMark::pos);
+        std::erase_if(gLocalBlockDeadlines, [&](auto const& pair) {
+            return !std::ranges::binary_search(blockMarks, pair.first, {}, &BlockOutlineMark::pos);
+        });
+    }
+    publishBlockMarks(std::move(blockMarks), view.settings);
 }
 
 void applyMarks(ll::event::ClientLevelTickEvent& event) {
@@ -122,13 +151,34 @@ void applyMarks(ll::event::ClientLevelTickEvent& event) {
             gObserver.store(std::make_shared<GlowPlayerKeyV1 const>(key));
         }
         if (!ll::service::getLevel()) {
-            const auto view = sync::updateClient(event.level(), *player);
+            const auto view      = sync::updateClient(event.level(), *player);
+            const auto blockView = sync::updateClientBlocks(event.level(), *player);
             if (view) collectCandidates(event.level(), *player, *view, sync::currentClientDeadlines());
             else publishMarks({});
+
+            if (blockView) {
+                const int32_t                 viewerDim = static_cast<int32_t>(player->getDimensionId());
+                const auto                    deadlines = sync::currentClientBlockDeadlines();
+                std::vector<BlockOutlineMark> blockMarks;
+                blockMarks.reserve(blockView->blocks.size());
+                for (auto const& [pos, binding] : blockView->blocks) {
+                    if (pos.dimension != viewerDim) continue;
+                    std::optional<Clock::time_point> expiresAt;
+                    if (const auto dIt = deadlines.find(pos); dIt != deadlines.end()) expiresAt = dIt->second;
+                    blockMarks.push_back({pos, binding.rgb, expiresAt});
+                }
+                auto settings              = view ? view->settings : core::OutlineSettings{};
+                settings.blockMerge        = blockView->blockMerge;
+                settings.blockClearOnBreak = blockView->blockClearOnBreak;
+                publishBlockMarks(std::move(blockMarks), settings);
+            } else {
+                publishBlockMarks({});
+            }
         }
     } else {
         gObserver.store(nullptr);
         publishMarks({});
+        publishBlockMarks({});
     }
 }
 
@@ -141,17 +191,21 @@ bool enableOutlineRendering() {
         {
             std::lock_guard lock(gLocalDeadlineMutex);
             gLocalDeadlines.clear();
+            gLocalBlockDeadlines.clear();
         }
         gObserver.store(nullptr);
         publishMarks({});
+        publishBlockMarks({});
     });
     gWorldExit = bus.emplaceListener<ll::event::ClientExitLevelEvent>([](auto&) {
         {
             std::lock_guard lock(gLocalDeadlineMutex);
             gLocalDeadlines.clear();
+            gLocalBlockDeadlines.clear();
         }
         gObserver.store(nullptr);
         publishMarks({});
+        publishBlockMarks({});
     });
     gServerTick = bus.emplaceListener<ll::event::ServerLevelTickEvent>(collectMarks);
     gClientTick = bus.emplaceListener<ll::event::ClientLevelTickEvent>(applyMarks);
@@ -167,9 +221,11 @@ void disableOutlineRendering() {
     {
         std::lock_guard lock(gLocalDeadlineMutex);
         gLocalDeadlines.clear();
+        gLocalBlockDeadlines.clear();
     }
     gObserver.store(nullptr);
     publishMarks({});
+    publishBlockMarks({});
     disableDrawCapture();
     gClientTick.reset();
     gServerTick.reset();

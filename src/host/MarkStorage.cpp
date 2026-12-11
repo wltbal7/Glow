@@ -161,6 +161,28 @@ void sortRuleBucket(std::vector<MarkStorage::AutoRuleEntry>& entries) {
     });
 }
 
+void sortBlockRuleBucket(std::vector<MarkStorage::BlockAutoRuleEntry>& entries) {
+    std::ranges::sort(entries, [](auto const& a, auto const& b) {
+        if (a.spec.maxDistance != b.spec.maxDistance) return a.spec.maxDistance < b.spec.maxDistance;
+        return a.ruleKey < b.ruleKey;
+    });
+}
+
+std::optional<GlowRgbV1> findBestMatchingBlockAutoRule(
+    std::span<MarkStorage::BlockAutoRuleEntry const> rules,
+    std::string_view                                 normalizedType,
+    double                                           distanceSq
+) {
+    if (normalizedType.empty() || distanceSq < 0.0) return std::nullopt;
+    for (auto const& entry : rules) {
+        if (entry.spec.blockType != normalizedType) continue;
+        const double limit = static_cast<double>(entry.spec.maxDistance);
+        if (distanceSq > limit * limit) continue;
+        return entry.color;
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
 void MarkStorage::reset(std::filesystem::path const& worldFolder) {
@@ -172,8 +194,13 @@ void MarkStorage::reset(std::filesystem::path const& worldFolder) {
     mNextAttempt = {};
     mMarksByViewer.clear();
     mAutoRulesByViewer.clear();
-    mNextExpiryMs = 0;
+    mBlockMarksByViewer.clear();
+    mBlockAutoRulesByViewer.clear();
+    mBlockMarksByPos.clear();
+    mNextExpiryMs      = 0;
+    mNextBlockExpiryMs = 0;
     ++mRevision;
+    ++mBlockRevision;
 }
 
 void MarkStorage::close(LogCallback const& log) {
@@ -189,8 +216,23 @@ void MarkStorage::close(LogCallback const& log) {
     mNextAttempt = {};
     mMarksByViewer.clear();
     mAutoRulesByViewer.clear();
-    mNextExpiryMs = 0;
+    mBlockMarksByViewer.clear();
+    mBlockAutoRulesByViewer.clear();
+    mBlockMarksByPos.clear();
+    mNextExpiryMs      = 0;
+    mNextBlockExpiryMs = 0;
     ++mRevision;
+    ++mBlockRevision;
+}
+
+void MarkStorage::reloadBlockPosIndexLocked() {
+    mBlockMarksByPos.clear();
+    for (auto const& [viewer, blocks] : mBlockMarksByViewer) {
+        for (auto const& [pos, entry] : blocks) {
+            (void)entry;
+            mBlockMarksByPos[pos].push_back(viewer);
+        }
+    }
 }
 
 void MarkStorage::recomputeNextExpiryLocked() noexcept {
@@ -205,6 +247,20 @@ void MarkStorage::recomputeNextExpiryLocked() noexcept {
         }
     }
     mNextExpiryMs = minExpiry;
+}
+
+void MarkStorage::recomputeNextBlockExpiryLocked() noexcept {
+    int64_t minExpiry = 0;
+    for (auto const& [viewer, blocks] : mBlockMarksByViewer) {
+        (void)viewer;
+        for (auto const& [pos, entry] : blocks) {
+            (void)pos;
+            if (entry.expiresAtMs > 0 && (minExpiry == 0 || entry.expiresAtMs < minExpiry)) {
+                minExpiry = entry.expiresAtMs;
+            }
+        }
+    }
+    mNextBlockExpiryMs = minExpiry;
 }
 
 bool MarkStorage::reloadIndexFromDb() {
@@ -269,10 +325,72 @@ bool MarkStorage::reloadIndexFromDb() {
     }
     if (step != SQLITE_DONE) return false;
 
-    mMarksByViewer     = std::move(loaded);
-    mAutoRulesByViewer = std::move(loadedAutoRules);
+    mMarksByViewer          = std::move(loaded);
+    mAutoRulesByViewer      = std::move(loadedAutoRules);
+
+    auto blockStmt = prepare(
+        mDb.get(),
+        "SELECT viewer_a,viewer_b,dimension,x,y,z,color,expires_at_ms FROM block_marks"
+    );
+    if (!blockStmt) return false;
+
+    std::map<core::ViewerIdentity, BlockViewerMap> loadedBlockMarks;
+    while ((step = sqlite3_step(blockStmt.get())) == SQLITE_ROW) {
+        const core::ViewerIdentity viewer{
+            std::bit_cast<uint64_t>(sqlite3_column_int64(blockStmt.get(), 0)),
+            std::bit_cast<uint64_t>(sqlite3_column_int64(blockStmt.get(), 1))
+        };
+        const core::BlockCoordKey pos{
+            sqlite3_column_int(blockStmt.get(), 2),
+            sqlite3_column_int(blockStmt.get(), 3),
+            sqlite3_column_int(blockStmt.get(), 4),
+            sqlite3_column_int(blockStmt.get(), 5)
+        };
+        if (!core::isValidBlockCoord(pos)) continue;
+        const int64_t expires = std::max<int64_t>(0, sqlite3_column_int64(blockStmt.get(), 7));
+        loadedBlockMarks[viewer][pos] = {unpackColorInt(sqlite3_column_int(blockStmt.get(), 6)), expires};
+    }
+    if (step != SQLITE_DONE) return false;
+
+    auto blockRuleStmt = prepare(
+        mDb.get(),
+        "SELECT viewer_a,viewer_b,rule_key,block_type,max_distance,color FROM block_auto_rules"
+    );
+    if (!blockRuleStmt) return false;
+
+    std::map<core::ViewerIdentity, BlockAutoRuleMap> loadedBlockRules;
+    auto readBlockRuleCol = [&](int col) -> std::string {
+        auto const* raw = reinterpret_cast<char const*>(sqlite3_column_text(blockRuleStmt.get(), col));
+        const int   len = sqlite3_column_bytes(blockRuleStmt.get(), col);
+        return (raw && len > 0) ? std::string(raw, static_cast<size_t>(len)) : std::string{};
+    };
+    while ((step = sqlite3_step(blockRuleStmt.get())) == SQLITE_ROW) {
+        const core::ViewerIdentity viewer{
+            std::bit_cast<uint64_t>(sqlite3_column_int64(blockRuleStmt.get(), 0)),
+            std::bit_cast<uint64_t>(sqlite3_column_int64(blockRuleStmt.get(), 1))
+        };
+        std::string             ruleKey = readBlockRuleCol(2);
+        core::BlockAutoRuleSpec spec;
+        const auto              norm = core::normalizeBlockType(readBlockRuleCol(3));
+        if (!norm) continue;
+        spec.blockType   = *norm;
+        spec.maxDistance = core::roundDistanceValue(static_cast<float>(sqlite3_column_double(blockRuleStmt.get(), 4)));
+        if (spec.maxDistance <= 0.0f) spec.maxDistance = core::kDefaultBlockRuleDistance;
+        if (!core::isValidBlockAutoRuleSpec(spec)) continue;
+        const auto expectedKey = core::canonicalBlockRuleKey(spec);
+        if (ruleKey.empty()) ruleKey = expectedKey;
+        const auto color = unpackColorInt(sqlite3_column_int(blockRuleStmt.get(), 5));
+        loadedBlockRules[viewer][ruleKey] = {ruleKey, std::move(spec), color};
+    }
+    if (step != SQLITE_DONE) return false;
+
+    mBlockMarksByViewer     = std::move(loadedBlockMarks);
+    mBlockAutoRulesByViewer = std::move(loadedBlockRules);
+    reloadBlockPosIndexLocked();
     recomputeNextExpiryLocked();
+    recomputeNextBlockExpiryLocked();
     ++mRevision;
+    ++mBlockRevision;
     return true;
 }
 
@@ -311,7 +429,7 @@ bool MarkStorage::ensureOpen(LogCallback const& log) {
 
     const auto schema = readSchemaVersion(db.get());
     if (schema < 0) return false;
-    if (schema > 4) {
+    if (schema > 5) {
         if (log) log(true, "Glow cannot use newer world mark schema " + std::to_string(schema));
         return false;
     }
@@ -325,7 +443,7 @@ bool MarkStorage::ensureOpen(LogCallback const& log) {
     if (schema < 2 || state == SQLITE_DONE) {
         if (!exec(db.get(), "BEGIN IMMEDIATE")) return false;
         const auto currentSchema = readSchemaVersion(db.get());
-        if (currentSchema < 0 || currentSchema > 4) return false;
+        if (currentSchema < 0 || currentSchema > 5) return false;
         if (!exec(
                 db.get(),
                 "CREATE TABLE IF NOT EXISTS marks ("
@@ -339,8 +457,10 @@ bool MarkStorage::ensureOpen(LogCallback const& log) {
                 "id INTEGER PRIMARY KEY CHECK(id=1),"
                 "dark_edge INTEGER NOT NULL CHECK(dark_edge IN (0,1)),"
                 "halo INTEGER NOT NULL CHECK(halo IN (0,1)),"
-                "max_targets INTEGER NOT NULL CHECK(max_targets BETWEEN 1 AND 254));"
-                "INSERT OR IGNORE INTO settings VALUES (1,1,0,32);"
+                "max_targets INTEGER NOT NULL CHECK(max_targets BETWEEN 1 AND 254),"
+                "block_merge INTEGER NOT NULL DEFAULT 1 CHECK(block_merge IN (0,1)),"
+                "block_clear_on_break INTEGER NOT NULL DEFAULT 1 CHECK(block_clear_on_break IN (0,1)));"
+                "INSERT OR IGNORE INTO settings VALUES (1,1,0,32,1,1);"
                 "CREATE TABLE IF NOT EXISTS auto_rules ("
                 "viewer_a INTEGER NOT NULL, viewer_b INTEGER NOT NULL,"
                 "rule_key TEXT NOT NULL CHECK(length(rule_key) BETWEEN 1 AND 256),"
@@ -350,11 +470,25 @@ bool MarkStorage::ensureOpen(LogCallback const& log) {
                 "max_health_pct INTEGER NOT NULL DEFAULT 0 CHECK(max_health_pct BETWEEN 0 AND 100),"
                 "rgb INTEGER NOT NULL CHECK(rgb BETWEEN 0 AND 16777215),"
                 "PRIMARY KEY(viewer_a, viewer_b, rule_key)) WITHOUT ROWID;"
+                "CREATE TABLE IF NOT EXISTS block_marks ("
+                "viewer_a INTEGER NOT NULL, viewer_b INTEGER NOT NULL,"
+                "dimension INTEGER NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL,"
+                "color INTEGER NOT NULL CHECK(color BETWEEN 0 AND 16777215),"
+                "expires_at_ms INTEGER NOT NULL DEFAULT 0,"
+                "PRIMARY KEY(viewer_a, viewer_b, dimension, x, y, z)) WITHOUT ROWID;"
+                "CREATE INDEX IF NOT EXISTS block_marks_by_pos ON block_marks(dimension, x, y, z);"
+                "CREATE TABLE IF NOT EXISTS block_auto_rules ("
+                "viewer_a INTEGER NOT NULL, viewer_b INTEGER NOT NULL,"
+                "rule_key TEXT NOT NULL CHECK(length(rule_key) BETWEEN 1 AND 256),"
+                "block_type TEXT NOT NULL,"
+                "max_distance REAL NOT NULL,"
+                "color INTEGER NOT NULL CHECK(color BETWEEN 0 AND 16777215),"
+                "PRIMARY KEY(viewer_a, viewer_b, rule_key)) WITHOUT ROWID;"
                 "CREATE TABLE IF NOT EXISTS glow_database_identity("
                 "singleton INTEGER PRIMARY KEY CHECK(singleton=1),part_a INTEGER NOT NULL,part_b INTEGER NOT NULL);"
                 "INSERT INTO glow_database_identity SELECT 1,random(),random() "
                 "WHERE NOT EXISTS(SELECT 1 FROM glow_database_identity);"
-                "PRAGMA user_version=4; COMMIT;"
+                "PRAGMA user_version=5; COMMIT;"
             )) {
             exec(db.get(), "ROLLBACK");
             if (log) log(true, "Glow could not open its world mark database");
@@ -415,15 +549,63 @@ bool MarkStorage::ensureOpen(LogCallback const& log) {
                 return false;
             }
         }
+        if (schema < 5) {
+            if (!exec(db.get(), "BEGIN IMMEDIATE")) return false;
+            bool ok = true;
+            if (!columnExists(db.get(), "PRAGMA table_info(settings)", "block_merge")) {
+                ok = exec(
+                    db.get(),
+                    "ALTER TABLE settings ADD COLUMN block_merge INTEGER NOT NULL DEFAULT 1 "
+                    "CHECK(block_merge IN (0,1));"
+                );
+            }
+            if (ok && !columnExists(db.get(), "PRAGMA table_info(settings)", "block_clear_on_break")) {
+                ok = exec(
+                    db.get(),
+                    "ALTER TABLE settings ADD COLUMN block_clear_on_break INTEGER NOT NULL DEFAULT 1 "
+                    "CHECK(block_clear_on_break IN (0,1));"
+                );
+            }
+            if (ok) {
+                ok = exec(
+                    db.get(),
+                    "CREATE TABLE IF NOT EXISTS block_marks ("
+                    "viewer_a INTEGER NOT NULL, viewer_b INTEGER NOT NULL,"
+                    "dimension INTEGER NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL,"
+                    "color INTEGER NOT NULL CHECK(color BETWEEN 0 AND 16777215),"
+                    "expires_at_ms INTEGER NOT NULL DEFAULT 0,"
+                    "PRIMARY KEY(viewer_a, viewer_b, dimension, x, y, z)) WITHOUT ROWID;"
+                    "CREATE INDEX IF NOT EXISTS block_marks_by_pos ON block_marks(dimension, x, y, z);"
+                    "CREATE TABLE IF NOT EXISTS block_auto_rules ("
+                    "viewer_a INTEGER NOT NULL, viewer_b INTEGER NOT NULL,"
+                    "rule_key TEXT NOT NULL CHECK(length(rule_key) BETWEEN 1 AND 256),"
+                    "block_type TEXT NOT NULL,"
+                    "max_distance REAL NOT NULL,"
+                    "color INTEGER NOT NULL CHECK(color BETWEEN 0 AND 16777215),"
+                    "PRIMARY KEY(viewer_a, viewer_b, rule_key)) WITHOUT ROWID;"
+                    "PRAGMA user_version=5; COMMIT;"
+                );
+            }
+            if (!ok) {
+                exec(db.get(), "ROLLBACK");
+                if (log) log(true, "Glow could not migrate its world mark database to schema v5");
+                return false;
+            }
+        }
     }
 
-    auto settingsStmt = prepare(db.get(), "SELECT dark_edge,halo,max_targets FROM settings WHERE id=1");
+    auto settingsStmt = prepare(
+        db.get(),
+        "SELECT dark_edge,halo,max_targets,block_merge,block_clear_on_break FROM settings WHERE id=1"
+    );
     if (!settingsStmt || sqlite3_step(settingsStmt.get()) != SQLITE_ROW) return false;
     const auto                  loadedMax = static_cast<uint32_t>(sqlite3_column_int(settingsStmt.get(), 2));
     const core::OutlineSettings loadedSettings{
         sqlite3_column_int(settingsStmt.get(), 0) != 0,
         sqlite3_column_int(settingsStmt.get(), 1) != 0,
-        std::clamp(loadedMax, core::kMinMaxTargets, core::kMaxMaxTargets)
+        std::clamp(loadedMax, core::kMinMaxTargets, core::kMaxMaxTargets),
+        sqlite3_column_int(settingsStmt.get(), 3) != 0,
+        sqlite3_column_int(settingsStmt.get(), 4) != 0
     };
     settingsStmt.reset();
 
@@ -450,7 +632,11 @@ bool MarkStorage::ensureOpen(LogCallback const& log) {
         mDb.reset();
         mMarksByViewer.clear();
         mAutoRulesByViewer.clear();
-        mNextExpiryMs = 0;
+        mBlockMarksByViewer.clear();
+        mBlockAutoRulesByViewer.clear();
+        mBlockMarksByPos.clear();
+        mNextExpiryMs      = 0;
+        mNextBlockExpiryMs = 0;
         return false;
     }
     return true;
@@ -913,17 +1099,576 @@ bool MarkStorage::updateSettings(core::OutlineSettings updated) {
     if (updated == mSettings) return true;
     auto statement = prepare(
         mDb.get(),
-        "UPDATE settings SET dark_edge=?1,halo=?2,max_targets=?3 WHERE id=1"
+        "UPDATE settings SET dark_edge=?1,halo=?2,max_targets=?3,block_merge=?4,block_clear_on_break=?5 WHERE id=1"
     );
     if (!statement || sqlite3_bind_int(statement.get(), 1, updated.darkEdge) != SQLITE_OK
         || sqlite3_bind_int(statement.get(), 2, updated.halo) != SQLITE_OK
         || sqlite3_bind_int(statement.get(), 3, static_cast<int>(updated.maxTargets)) != SQLITE_OK
+        || sqlite3_bind_int(statement.get(), 4, updated.blockMerge) != SQLITE_OK
+        || sqlite3_bind_int(statement.get(), 5, updated.blockClearOnBreak) != SQLITE_OK
         || sqlite3_step(statement.get()) != SQLITE_DONE) {
         return false;
     }
     mSettings = updated;
     ++mRevision;
+    ++mBlockRevision;
     return true;
+}
+
+uint32_t MarkStorage::mutateBlockMarks(
+    std::span<core::BlockMarkKey const> rows,
+    std::optional<GlowRgbV1>            color,
+    size_t*                             changed,
+    int64_t                             expiresAtMs
+) {
+    if (expiresAtMs < 0 || !std::ranges::all_of(rows, core::isValidBlockMarkKey)) return GLOW_INVALID_ARGUMENT;
+    if (!mDb) return mFolder.empty() ? GLOW_NO_WORLD : GLOW_STORAGE_ERROR;
+
+    auto*       db  = mDb.get();
+    char const* sql = color
+                        ? "INSERT INTO block_marks (viewer_a,viewer_b,dimension,x,y,z,color,expires_at_ms) "
+                          "VALUES (?1,?2,?3,?4,?5,?6,?7,?8) "
+                          "ON CONFLICT DO UPDATE SET color=excluded.color, expires_at_ms=excluded.expires_at_ms "
+                          "WHERE color<>excluded.color OR expires_at_ms<>excluded.expires_at_ms"
+                        : "DELETE FROM block_marks WHERE viewer_a=?1 AND viewer_b=?2 "
+                          "AND dimension=?3 AND x=?4 AND y=?5 AND z=?6";
+    auto stmt = prepare(db, sql);
+    if (!stmt || !exec(db, "BEGIN IMMEDIATE")) return GLOW_STORAGE_ERROR;
+
+    size_t count = 0;
+    for (auto const& mark : rows) {
+        bool ok = sqlite3_bind_int64(stmt.get(), 1, sqlInteger(mark.viewer.first)) == SQLITE_OK
+               && sqlite3_bind_int64(stmt.get(), 2, sqlInteger(mark.viewer.second)) == SQLITE_OK
+               && sqlite3_bind_int(stmt.get(), 3, mark.pos.dimension) == SQLITE_OK
+               && sqlite3_bind_int(stmt.get(), 4, mark.pos.x) == SQLITE_OK
+               && sqlite3_bind_int(stmt.get(), 5, mark.pos.y) == SQLITE_OK
+               && sqlite3_bind_int(stmt.get(), 6, mark.pos.z) == SQLITE_OK;
+        if (ok && color) {
+            ok = sqlite3_bind_int(stmt.get(), 7, packColorInt(*color)) == SQLITE_OK
+              && sqlite3_bind_int64(stmt.get(), 8, expiresAtMs) == SQLITE_OK;
+        }
+        if (!ok || sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            stmt.reset();
+            exec(db, "ROLLBACK");
+            return GLOW_STORAGE_ERROR;
+        }
+        count += static_cast<size_t>(sqlite3_changes(db));
+        sqlite3_reset(stmt.get());
+    }
+    stmt.reset();
+    if (!exec(db, "COMMIT")) {
+        exec(db, "ROLLBACK");
+        return GLOW_STORAGE_ERROR;
+    }
+
+    if (count > 0) {
+        for (auto const& mark : rows) {
+            const auto viewerKey = core::viewerIdentity(mark.viewer);
+            if (color) {
+                auto& viewerMap = mBlockMarksByViewer[viewerKey];
+                const bool isNew = !viewerMap.contains(mark.pos);
+                viewerMap[mark.pos] = {*color, expiresAtMs};
+                if (isNew) {
+                    auto& posVec = mBlockMarksByPos[mark.pos];
+                    if (std::ranges::find(posVec, viewerKey) == posVec.end()) posVec.push_back(viewerKey);
+                }
+            } else if (auto vIt = mBlockMarksByViewer.find(viewerKey); vIt != mBlockMarksByViewer.end()) {
+                if (vIt->second.erase(mark.pos) != 0) {
+                    if (auto pIt = mBlockMarksByPos.find(mark.pos); pIt != mBlockMarksByPos.end()) {
+                        std::erase(pIt->second, viewerKey);
+                        if (pIt->second.empty()) mBlockMarksByPos.erase(pIt);
+                    }
+                }
+                if (vIt->second.empty()) mBlockMarksByViewer.erase(vIt);
+            }
+        }
+        recomputeNextBlockExpiryLocked();
+        ++mBlockRevision;
+    }
+    if (changed) *changed = count;
+    return GLOW_OK;
+}
+
+uint32_t MarkStorage::clearBlockMarksAtPos(core::BlockCoordKey const& pos, size_t* changed) {
+    if (!core::isValidBlockCoord(pos)) return GLOW_INVALID_ARGUMENT;
+    if (!mDb) return mFolder.empty() ? GLOW_NO_WORLD : GLOW_STORAGE_ERROR;
+
+    if (!mBlockMarksByPos.contains(pos)) {
+        if (changed) *changed = 0;
+        return GLOW_OK;
+    }
+
+    auto stmt = prepare(mDb.get(), "DELETE FROM block_marks WHERE dimension=?1 AND x=?2 AND y=?3 AND z=?4");
+    if (!stmt || !exec(mDb.get(), "BEGIN IMMEDIATE")) return GLOW_STORAGE_ERROR;
+    if (sqlite3_bind_int(stmt.get(), 1, pos.dimension) != SQLITE_OK
+        || sqlite3_bind_int(stmt.get(), 2, pos.x) != SQLITE_OK
+        || sqlite3_bind_int(stmt.get(), 3, pos.y) != SQLITE_OK
+        || sqlite3_bind_int(stmt.get(), 4, pos.z) != SQLITE_OK
+        || sqlite3_step(stmt.get()) != SQLITE_DONE) {
+        stmt.reset();
+        exec(mDb.get(), "ROLLBACK");
+        return GLOW_STORAGE_ERROR;
+    }
+    const size_t count = static_cast<size_t>(sqlite3_changes(mDb.get()));
+    stmt.reset();
+    if (!exec(mDb.get(), "COMMIT")) {
+        exec(mDb.get(), "ROLLBACK");
+        return GLOW_STORAGE_ERROR;
+    }
+
+    if (auto pIt = mBlockMarksByPos.find(pos); pIt != mBlockMarksByPos.end()) {
+        for (auto const& viewerKey : pIt->second) {
+            if (auto vIt = mBlockMarksByViewer.find(viewerKey); vIt != mBlockMarksByViewer.end()) {
+                vIt->second.erase(pos);
+                if (vIt->second.empty()) mBlockMarksByViewer.erase(vIt);
+            }
+        }
+        mBlockMarksByPos.erase(pIt);
+    }
+    if (count > 0) {
+        recomputeNextBlockExpiryLocked();
+        ++mBlockRevision;
+    }
+    if (changed) *changed = count;
+    return GLOW_OK;
+}
+
+uint32_t MarkStorage::clearBlockMarksInArea(
+    std::span<GlowPlayerKeyV1 const> viewers,
+    core::BlockCoordKey const&       minPos,
+    core::BlockCoordKey const&       maxPos,
+    size_t*                          changed
+) {
+    if (minPos.dimension != maxPos.dimension || minPos.x > maxPos.x || minPos.y > maxPos.y || minPos.z > maxPos.z
+        || !core::isValidBlockCoord(minPos) || !core::isValidBlockCoord(maxPos)
+        || !std::ranges::all_of(viewers, core::isValidPlayerKey)) {
+        return GLOW_INVALID_ARGUMENT;
+    }
+    if (!mDb) return mFolder.empty() ? GLOW_NO_WORLD : GLOW_STORAGE_ERROR;
+
+    auto*       db  = mDb.get();
+    char const* sql = viewers.empty()
+                        ? "DELETE FROM block_marks WHERE dimension=?1 AND x BETWEEN ?2 AND ?3 AND y BETWEEN ?4 AND ?5 AND z BETWEEN ?6 AND ?7"
+                        : "DELETE FROM block_marks WHERE viewer_a=?1 AND viewer_b=?2 AND dimension=?3 "
+                          "AND x BETWEEN ?4 AND ?5 AND y BETWEEN ?6 AND ?7 AND z BETWEEN ?8 AND ?9";
+    auto stmt = prepare(db, sql);
+    if (!stmt || !exec(db, "BEGIN IMMEDIATE")) return GLOW_STORAGE_ERROR;
+
+    size_t count = 0;
+    if (viewers.empty()) {
+        if (sqlite3_bind_int(stmt.get(), 1, minPos.dimension) != SQLITE_OK
+            || sqlite3_bind_int(stmt.get(), 2, minPos.x) != SQLITE_OK
+            || sqlite3_bind_int(stmt.get(), 3, maxPos.x) != SQLITE_OK
+            || sqlite3_bind_int(stmt.get(), 4, minPos.y) != SQLITE_OK
+            || sqlite3_bind_int(stmt.get(), 5, maxPos.y) != SQLITE_OK
+            || sqlite3_bind_int(stmt.get(), 6, minPos.z) != SQLITE_OK
+            || sqlite3_bind_int(stmt.get(), 7, maxPos.z) != SQLITE_OK
+            || sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            stmt.reset();
+            exec(db, "ROLLBACK");
+            return GLOW_STORAGE_ERROR;
+        }
+        count = static_cast<size_t>(sqlite3_changes(db));
+    } else {
+        for (auto const& viewer : viewers) {
+            if (sqlite3_bind_int64(stmt.get(), 1, sqlInteger(viewer.first)) != SQLITE_OK
+                || sqlite3_bind_int64(stmt.get(), 2, sqlInteger(viewer.second)) != SQLITE_OK
+                || sqlite3_bind_int(stmt.get(), 3, minPos.dimension) != SQLITE_OK
+                || sqlite3_bind_int(stmt.get(), 4, minPos.x) != SQLITE_OK
+                || sqlite3_bind_int(stmt.get(), 5, maxPos.x) != SQLITE_OK
+                || sqlite3_bind_int(stmt.get(), 6, minPos.y) != SQLITE_OK
+                || sqlite3_bind_int(stmt.get(), 7, maxPos.y) != SQLITE_OK
+                || sqlite3_bind_int(stmt.get(), 8, minPos.z) != SQLITE_OK
+                || sqlite3_bind_int(stmt.get(), 9, maxPos.z) != SQLITE_OK
+                || sqlite3_step(stmt.get()) != SQLITE_DONE) {
+                stmt.reset();
+                exec(db, "ROLLBACK");
+                return GLOW_STORAGE_ERROR;
+            }
+            count += static_cast<size_t>(sqlite3_changes(db));
+            sqlite3_reset(stmt.get());
+        }
+    }
+    stmt.reset();
+    if (!exec(db, "COMMIT")) {
+        exec(db, "ROLLBACK");
+        return GLOW_STORAGE_ERROR;
+    }
+
+    if (count > 0) {
+        auto inArea = [&](core::BlockCoordKey const& p) {
+            return p.dimension == minPos.dimension && p.x >= minPos.x && p.x <= maxPos.x && p.y >= minPos.y
+                && p.y <= maxPos.y && p.z >= minPos.z && p.z <= maxPos.z;
+        };
+        if (viewers.empty()) {
+            for (auto vIt = mBlockMarksByViewer.begin(); vIt != mBlockMarksByViewer.end();) {
+                std::erase_if(vIt->second, [&](auto const& pair) { return inArea(pair.first); });
+                if (vIt->second.empty()) vIt = mBlockMarksByViewer.erase(vIt);
+                else ++vIt;
+            }
+        } else {
+            for (auto const& viewer : viewers) {
+                if (auto vIt = mBlockMarksByViewer.find(core::viewerIdentity(viewer)); vIt != mBlockMarksByViewer.end()) {
+                    std::erase_if(vIt->second, [&](auto const& pair) { return inArea(pair.first); });
+                    if (vIt->second.empty()) mBlockMarksByViewer.erase(vIt);
+                }
+            }
+        }
+        reloadBlockPosIndexLocked();
+        recomputeNextBlockExpiryLocked();
+        ++mBlockRevision;
+    }
+    if (changed) *changed = count;
+    return GLOW_OK;
+}
+
+uint32_t MarkStorage::clearAllBlockMarks(std::span<GlowPlayerKeyV1 const> viewers, size_t* changed) {
+    if (!std::ranges::all_of(viewers, core::isValidPlayerKey)) return GLOW_INVALID_ARGUMENT;
+    if (!mDb) return mFolder.empty() ? GLOW_NO_WORLD : GLOW_STORAGE_ERROR;
+
+    auto*       db   = mDb.get();
+    char const* sql  = viewers.empty() ? "DELETE FROM block_marks" : "DELETE FROM block_marks WHERE viewer_a=?1 AND viewer_b=?2";
+    auto        stmt = prepare(db, sql);
+    if (!stmt || !exec(db, "BEGIN IMMEDIATE")) return GLOW_STORAGE_ERROR;
+
+    size_t count = 0;
+    if (viewers.empty()) {
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            stmt.reset();
+            exec(db, "ROLLBACK");
+            return GLOW_STORAGE_ERROR;
+        }
+        count = static_cast<size_t>(sqlite3_changes(db));
+    } else {
+        for (auto const& viewer : viewers) {
+            if (sqlite3_bind_int64(stmt.get(), 1, sqlInteger(viewer.first)) != SQLITE_OK
+                || sqlite3_bind_int64(stmt.get(), 2, sqlInteger(viewer.second)) != SQLITE_OK
+                || sqlite3_step(stmt.get()) != SQLITE_DONE) {
+                stmt.reset();
+                exec(db, "ROLLBACK");
+                return GLOW_STORAGE_ERROR;
+            }
+            count += static_cast<size_t>(sqlite3_changes(db));
+            sqlite3_reset(stmt.get());
+        }
+    }
+    stmt.reset();
+    if (!exec(db, "COMMIT")) {
+        exec(db, "ROLLBACK");
+        return GLOW_STORAGE_ERROR;
+    }
+
+    if (count > 0) {
+        if (viewers.empty()) {
+            mBlockMarksByViewer.clear();
+        } else {
+            for (auto const& viewer : viewers) {
+                mBlockMarksByViewer.erase(core::viewerIdentity(viewer));
+            }
+        }
+        reloadBlockPosIndexLocked();
+        recomputeNextBlockExpiryLocked();
+        ++mBlockRevision;
+    }
+    if (changed) *changed = count;
+    return GLOW_OK;
+}
+
+uint32_t MarkStorage::readBlockMarkInfo(
+    GlowPlayerKeyV1            viewer,
+    core::BlockCoordKey const& pos,
+    GlowMarkInfoV1*            output,
+    int64_t                    nowEpochMs
+) const {
+    if (!output || !core::isValidPlayerKey(viewer) || !core::isValidBlockCoord(pos)) return GLOW_INVALID_ARGUMENT;
+    if (!mDb) return mFolder.empty() ? GLOW_NO_WORLD : GLOW_STORAGE_ERROR;
+
+    const auto vIt = mBlockMarksByViewer.find(core::viewerIdentity(viewer));
+    if (vIt == mBlockMarksByViewer.end()) return GLOW_NOT_FOUND;
+    const auto pIt = vIt->second.find(pos);
+    if (pIt == vIt->second.end() || isExpiredEntry(pIt->second, nowEpochMs)) return GLOW_NOT_FOUND;
+
+    std::memset(output, 0, sizeof(*output));
+    output->color = pIt->second.color;
+    output->remaining_ms =
+        pIt->second.expiresAtMs > 0 ? static_cast<uint64_t>(pIt->second.expiresAtMs - nowEpochMs) : 0ull;
+    return GLOW_OK;
+}
+
+size_t MarkStorage::purgeExpiredBlockMarks(int64_t nowEpochMs) {
+    if (!mDb || mNextBlockExpiryMs == 0 || nowEpochMs < mNextBlockExpiryMs) return 0;
+
+    auto stmt = prepare(mDb.get(), "DELETE FROM block_marks WHERE expires_at_ms>0 AND expires_at_ms<=?1");
+    if (!stmt || sqlite3_bind_int64(stmt.get(), 1, nowEpochMs) != SQLITE_OK
+        || sqlite3_step(stmt.get()) != SQLITE_DONE) {
+        return 0;
+    }
+    const size_t sqlChanged = static_cast<size_t>(sqlite3_changes(mDb.get()));
+
+    size_t erased = 0;
+    for (auto vIt = mBlockMarksByViewer.begin(); vIt != mBlockMarksByViewer.end();) {
+        erased += std::erase_if(vIt->second, [&](auto const& pair) {
+            return isExpiredEntry(pair.second, nowEpochMs);
+        });
+        if (vIt->second.empty()) vIt = mBlockMarksByViewer.erase(vIt);
+        else ++vIt;
+    }
+    if (erased > 0 || sqlChanged > 0) {
+        reloadBlockPosIndexLocked();
+        recomputeNextBlockExpiryLocked();
+        ++mBlockRevision;
+    } else {
+        recomputeNextBlockExpiryLocked();
+    }
+    return erased;
+}
+
+uint32_t MarkStorage::mutateBlockAutoRules(
+    std::span<core::BlockAutoRuleKey const> rows,
+    std::optional<GlowRgbV1>                color,
+    size_t*                                 changed
+) {
+    if (!std::ranges::all_of(rows, core::isValidBlockAutoRuleKey)) return GLOW_INVALID_ARGUMENT;
+    if (!mDb) return mFolder.empty() ? GLOW_NO_WORLD : GLOW_STORAGE_ERROR;
+
+    auto*       db  = mDb.get();
+    char const* sql = color
+                        ? "INSERT INTO block_auto_rules "
+                          "(viewer_a,viewer_b,rule_key,block_type,max_distance,color) "
+                          "VALUES (?1,?2,?3,?4,?5,?6) "
+                          "ON CONFLICT DO UPDATE SET "
+                          "block_type=excluded.block_type,max_distance=excluded.max_distance,color=excluded.color "
+                          "WHERE color<>excluded.color OR max_distance<>excluded.max_distance"
+                        : "DELETE FROM block_auto_rules WHERE viewer_a=?1 AND viewer_b=?2 AND rule_key=?3";
+    auto stmt = prepare(db, sql);
+    if (!stmt || !exec(db, "BEGIN IMMEDIATE")) return GLOW_STORAGE_ERROR;
+
+    std::vector<std::string> keys;
+    keys.reserve(rows.size());
+    size_t count = 0;
+    for (auto const& rule : rows) {
+        const auto ruleKey = core::canonicalBlockRuleKey(rule.spec);
+        bool       ok      = bindAutoRuleKey(stmt.get(), rule.viewer, ruleKey);
+        if (ok && color) {
+            const float effDist = core::effectiveBlockRuleDistance(rule.spec);
+            ok = bindTextCol(stmt.get(), 4, rule.spec.blockType)
+              && sqlite3_bind_double(stmt.get(), 5, static_cast<double>(effDist)) == SQLITE_OK
+              && sqlite3_bind_int(stmt.get(), 6, packColorInt(*color)) == SQLITE_OK;
+        }
+        if (!ok || sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            stmt.reset();
+            exec(db, "ROLLBACK");
+            return GLOW_STORAGE_ERROR;
+        }
+        count += static_cast<size_t>(sqlite3_changes(db));
+        keys.push_back(ruleKey);
+        sqlite3_reset(stmt.get());
+    }
+    stmt.reset();
+    if (!exec(db, "COMMIT")) {
+        exec(db, "ROLLBACK");
+        return GLOW_STORAGE_ERROR;
+    }
+
+    if (count > 0) {
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto  viewerKey = core::viewerIdentity(rows[i].viewer);
+            auto const& ruleKey   = keys[i];
+            if (color) {
+                auto normalizedSpec        = rows[i].spec;
+                normalizedSpec.maxDistance = core::effectiveBlockRuleDistance(normalizedSpec);
+                mBlockAutoRulesByViewer[viewerKey][ruleKey] = {ruleKey, std::move(normalizedSpec), *color};
+            } else if (auto vIt = mBlockAutoRulesByViewer.find(viewerKey); vIt != mBlockAutoRulesByViewer.end()) {
+                vIt->second.erase(ruleKey);
+                if (vIt->second.empty()) mBlockAutoRulesByViewer.erase(vIt);
+            }
+        }
+        ++mBlockRevision;
+    }
+    if (changed) *changed = count;
+    return GLOW_OK;
+}
+
+uint32_t MarkStorage::clearBlockAutoRulesByType(
+    std::optional<GlowPlayerKeyV1> viewer,
+    std::string_view               normalizedBlockType,
+    size_t*                        changed
+) {
+    if (normalizedBlockType.empty()) return GLOW_INVALID_ARGUMENT;
+    if (viewer && !core::isWildcardPlayerKey(*viewer) && !core::isValidPlayerKey(*viewer)) return GLOW_INVALID_ARGUMENT;
+    if (!mDb) return mFolder.empty() ? GLOW_NO_WORLD : GLOW_STORAGE_ERROR;
+
+    auto*       db  = mDb.get();
+    char const* sql = viewer
+                        ? "DELETE FROM block_auto_rules WHERE viewer_a=?1 AND viewer_b=?2 AND block_type=?3"
+                        : "DELETE FROM block_auto_rules WHERE block_type=?1";
+    auto        stmt = prepare(db, sql);
+    if (!stmt || !exec(db, "BEGIN IMMEDIATE")) return GLOW_STORAGE_ERROR;
+
+    bool ok = false;
+    if (viewer) {
+        ok = sqlite3_bind_int64(stmt.get(), 1, sqlInteger(viewer->first)) == SQLITE_OK
+          && sqlite3_bind_int64(stmt.get(), 2, sqlInteger(viewer->second)) == SQLITE_OK
+          && bindTextCol(stmt.get(), 3, normalizedBlockType);
+    } else {
+        ok = bindTextCol(stmt.get(), 1, normalizedBlockType);
+    }
+    if (!ok || sqlite3_step(stmt.get()) != SQLITE_DONE) {
+        stmt.reset();
+        exec(db, "ROLLBACK");
+        return GLOW_STORAGE_ERROR;
+    }
+    const size_t count = static_cast<size_t>(sqlite3_changes(db));
+    stmt.reset();
+    if (!exec(db, "COMMIT")) {
+        exec(db, "ROLLBACK");
+        return GLOW_STORAGE_ERROR;
+    }
+
+    if (count > 0) {
+        if (viewer) {
+            if (auto vIt = mBlockAutoRulesByViewer.find(core::viewerIdentity(*viewer));
+                vIt != mBlockAutoRulesByViewer.end()) {
+                std::erase_if(vIt->second, [&](auto const& pair) {
+                    return pair.second.spec.blockType == normalizedBlockType;
+                });
+                if (vIt->second.empty()) mBlockAutoRulesByViewer.erase(vIt);
+            }
+        } else {
+            for (auto vIt = mBlockAutoRulesByViewer.begin(); vIt != mBlockAutoRulesByViewer.end();) {
+                std::erase_if(vIt->second, [&](auto const& pair) {
+                    return pair.second.spec.blockType == normalizedBlockType;
+                });
+                if (vIt->second.empty()) vIt = mBlockAutoRulesByViewer.erase(vIt);
+                else ++vIt;
+            }
+        }
+        ++mBlockRevision;
+    }
+    if (changed) *changed = count;
+    return GLOW_OK;
+}
+
+uint32_t MarkStorage::clearAllBlockAutoRules(
+    std::span<GlowPlayerKeyV1 const> viewers,
+    size_t*                          changed
+) {
+    if (!std::ranges::all_of(viewers, [](GlowPlayerKeyV1 v) {
+            return core::isWildcardPlayerKey(v) || core::isValidPlayerKey(v);
+        })) {
+        return GLOW_INVALID_ARGUMENT;
+    }
+    if (!mDb) return mFolder.empty() ? GLOW_NO_WORLD : GLOW_STORAGE_ERROR;
+
+    auto*       db   = mDb.get();
+    char const* sql  = viewers.empty() ? "DELETE FROM block_auto_rules"
+                                       : "DELETE FROM block_auto_rules WHERE viewer_a=?1 AND viewer_b=?2";
+    auto        stmt = prepare(db, sql);
+    if (!stmt || !exec(db, "BEGIN IMMEDIATE")) return GLOW_STORAGE_ERROR;
+
+    size_t count = 0;
+    if (viewers.empty()) {
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            stmt.reset();
+            exec(db, "ROLLBACK");
+            return GLOW_STORAGE_ERROR;
+        }
+        count = static_cast<size_t>(sqlite3_changes(db));
+    } else {
+        for (auto const& viewer : viewers) {
+            if (sqlite3_bind_int64(stmt.get(), 1, sqlInteger(viewer.first)) != SQLITE_OK
+                || sqlite3_bind_int64(stmt.get(), 2, sqlInteger(viewer.second)) != SQLITE_OK
+                || sqlite3_step(stmt.get()) != SQLITE_DONE) {
+                stmt.reset();
+                exec(db, "ROLLBACK");
+                return GLOW_STORAGE_ERROR;
+            }
+            count += static_cast<size_t>(sqlite3_changes(db));
+            sqlite3_reset(stmt.get());
+        }
+    }
+    stmt.reset();
+    if (!exec(db, "COMMIT")) {
+        exec(db, "ROLLBACK");
+        return GLOW_STORAGE_ERROR;
+    }
+
+    if (count > 0) {
+        if (viewers.empty()) {
+            mBlockAutoRulesByViewer.clear();
+        } else {
+            for (auto const& viewer : viewers) {
+                mBlockAutoRulesByViewer.erase(core::viewerIdentity(viewer));
+            }
+        }
+        ++mBlockRevision;
+    }
+    if (changed) *changed = count;
+    return GLOW_OK;
+}
+
+std::optional<std::vector<core::StoredBlockMark>> MarkStorage::loadViewerBlockMarks(
+    GlowPlayerKeyV1 viewer,
+    int64_t         nowEpochMs
+) const {
+    if (!mDb) return std::nullopt;
+    std::vector<core::StoredBlockMark> rows;
+    if (const auto vIt = mBlockMarksByViewer.find(core::viewerIdentity(viewer)); vIt != mBlockMarksByViewer.end()) {
+        rows.reserve(vIt->second.size());
+        for (auto const& [pos, entry] : vIt->second) {
+            if (isExpiredEntry(entry, nowEpochMs)) continue;
+            rows.push_back({pos, entry.color, entry.expiresAtMs});
+        }
+    }
+    return rows;
+}
+
+std::optional<std::vector<core::StoredBlockAutoRule>> MarkStorage::loadAllBlockAutoRules() const {
+    if (!mDb) return std::nullopt;
+    std::vector<core::StoredBlockAutoRule> rows;
+    for (auto const& [viewer, rules] : mBlockAutoRulesByViewer) {
+        for (auto const& [key, entry] : rules) {
+            (void)key;
+            rows.push_back({{viewer.first, viewer.second}, entry.ruleKey, entry.spec, entry.color});
+        }
+    }
+    return rows;
+}
+
+MarkStorage::BlockAutoRuleSnapshot MarkStorage::snapshotBlockAutoRules(GlowPlayerKeyV1 viewer) const {
+    BlockAutoRuleSnapshot snapshot;
+    if (!mDb || mBlockAutoRulesByViewer.empty()) return snapshot;
+
+    auto collectBucket = [&](BlockAutoRuleMap const& src, std::vector<BlockAutoRuleEntry>& dst) {
+        dst.reserve(src.size());
+        for (auto const& [key, entry] : src) {
+            (void)key;
+            snapshot.maxRadius = (std::max)(snapshot.maxRadius, entry.spec.maxDistance);
+            dst.push_back(entry);
+        }
+        sortBlockRuleBucket(dst);
+    };
+
+    if (core::isValidPlayerKey(viewer)) {
+        if (auto vIt = mBlockAutoRulesByViewer.find(core::viewerIdentity(viewer));
+            vIt != mBlockAutoRulesByViewer.end()) {
+            collectBucket(vIt->second, snapshot.viewerRules);
+        }
+    }
+    if (auto gIt = mBlockAutoRulesByViewer.find(core::ViewerIdentity{0, 0}); gIt != mBlockAutoRulesByViewer.end()) {
+        collectBucket(gIt->second, snapshot.globalRules);
+    }
+    return snapshot;
+}
+
+std::optional<GlowRgbV1> MarkStorage::matchBlockAutoRuleSnapshot(
+    BlockAutoRuleSnapshot const& snapshot,
+    std::string_view             normalizedBlockType,
+    double                       distanceSq
+) {
+    if (snapshot.empty() || normalizedBlockType.empty()) return std::nullopt;
+    if (auto hit = findBestMatchingBlockAutoRule(snapshot.viewerRules, normalizedBlockType, distanceSq)) return hit;
+    return findBestMatchingBlockAutoRule(snapshot.globalRules, normalizedBlockType, distanceSq);
 }
 
 bool MarkStorage::forgetActor(int64_t actorRawId) {

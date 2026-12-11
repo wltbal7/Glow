@@ -10,15 +10,20 @@
 #include "mc/client/renderer/actor/v2/DataDrivenRendererV2.h"
 #include "mc/client/renderer/game/ItemInHandRenderer.h"
 #include "mc/client/renderer/game/LevelRenderer.h"
+#include "mc/client/renderer/game/LevelRendererPlayer.h"
 #include "mc/deps/minecraft_renderer/framebuilder/FrameBuilder.h"
 #include "mc/deps/minecraft_renderer/objects/FrameRenderObject.h"
 #include "mc/deps/minecraft_renderer/objects/ViewRenderObject.h"
+#include "mc/deps/renderer/Camera.h"
 #include "mc/legacy/ActorRuntimeID.h"
 #include "mc/world/actor/Actor.h"
 #include "mc/world/actor/ActorFlags.h"
 #include "mc/world/actor/ActorType.h"
 #include "mc/world/actor/OminousItemSpawner.h"
+#include "mc/world/level/BlockSource.h"
+#include "mc/world/level/dimension/Dimension.h"
 #include "mod/Glow.h"
+#include "render/BlockOutlineShapes.h"
 #include "render/GlowCloudOutline.h"
 #include "render/GlowMaskTypes.h"
 
@@ -94,9 +99,24 @@ struct FrameSelection {
     std::unordered_map<int64_t, SubmittedActor> submitted;
 };
 
-std::atomic<std::shared_ptr<MarkSnapshot const>> gPublishedMarks;
-thread_local FrameSelection*                       tlFrameSelection{};
-thread_local DataDrivenRendererV2*                 tlActiveRenderer{};
+struct BlockMarkSnapshot {
+    std::vector<BlockOutlineMark> marks;
+    core::OutlineSettings         settings{};
+};
+
+struct CapturedCamera {
+    bool        valid{};
+    glm::mat4x4 view{1.0f};
+    glm::mat4x4 proj{1.0f};
+    glm::vec3   pos{0.0f};
+    float       zNear{0.025f};
+    float       zFar{256.0f};
+};
+
+std::atomic<std::shared_ptr<MarkSnapshot const>>      gPublishedMarks;
+std::atomic<std::shared_ptr<BlockMarkSnapshot const>> gPublishedBlocks;
+thread_local FrameSelection*                            tlFrameSelection{};
+thread_local DataDrivenRendererV2*                      tlActiveRenderer{};
 
 FuncPtr          gInsertTarget{};
 FuncPtr          gGenerateTarget{};
@@ -110,8 +130,13 @@ TryAddActor      gOriginalTryAdd{};
 SubmitAttachable gOriginalSubmitAttachable{};
 bool             gD3D12Installed{};
 std::once_flag   gInstallOnce;
+std::once_flag   gBlockCamLogOnce;
 
 std::mutex               gSelectionMutex;
+std::mutex               gBlockSelectionMutex;
+std::mutex               gCameraMutex;
+CapturedCamera           gCapturedCamera;
+std::atomic_uint64_t     gBlockFrameSeq{1};
 std::vector<OutlineMark> gActiveMarks;
 core::OutlineSettings    gLastSettings;
 
@@ -527,6 +552,186 @@ void installProbes(FrameBuilder& builder) {
     }
 }
 
+bool isFiniteMat4(glm::mat4x4 const& m) noexcept {
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            if (!std::isfinite(m[c][r])) return false;
+        }
+    }
+    return true;
+}
+
+std::array<float, 16> toFloatArray(glm::mat4x4 const& m) noexcept {
+    std::array<float, 16> out{};
+    std::memcpy(out.data(), &m[0][0], sizeof(out));
+    return out;
+}
+
+void storeCameraSnapshot(::mce::Camera const& camera) {
+    glm::mat4x4 const view  = *camera.viewMatrixStack->top()._m;
+    glm::mat4x4 const proj  = *camera.projectionMatrixStack->top()._m;
+    glm::vec3 const   pos   = *camera.mPosition;
+    const float       zNear = camera.mZNear;
+    const float       zFar  = camera.mZFar;
+    if (!isFiniteMat4(view) || !isFiniteMat4(proj) || proj[0][0] == 0.0f || proj[1][1] == 0.0f) return;
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return;
+    std::lock_guard lock(gCameraMutex);
+    gCapturedCamera = {
+        true,
+        view,
+        proj,
+        pos,
+        (std::isfinite(zNear) && zNear > 0.0f) ? zNear : 0.025f,
+        (std::isfinite(zFar) && zFar > zNear) ? zFar : 256.0f
+    };
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    SetupCameraProbe,
+    ll::memory::HookPriority::Normal,
+    LevelRendererPlayer,
+    &LevelRendererPlayer::setupCamera,
+    void,
+    ::mce::Camera& camera,
+    float          a
+) {
+    origin(camera, a);
+    storeCameraSnapshot(camera);
+}
+
+void submitBlockFrameForView(
+    BlockMarkSnapshot const&   blockSnapshot,
+    BlockSource const*         region,
+    glm::vec3 const&           camPos,
+    ::mce::Camera const*       fallbackCamera
+) {
+    if (!region || blockSnapshot.marks.empty()) {
+        commitBlockFrame(nullptr);
+        return;
+    }
+
+    CapturedCamera cam{};
+    {
+        std::lock_guard lock(gCameraMutex);
+        cam = gCapturedCamera;
+    }
+    if (!cam.valid && fallbackCamera) {
+        storeCameraSnapshot(*fallbackCamera);
+        std::lock_guard lock(gCameraMutex);
+        cam = gCapturedCamera;
+    }
+    if (!cam.valid) {
+        commitBlockFrame(nullptr);
+        return;
+    }
+
+    std::vector<core::BlockOutlineCandidate> candidates;
+    candidates.reserve(blockSnapshot.marks.size());
+    const bool keepAirBox = !blockSnapshot.settings.blockClearOnBreak;
+    for (auto const& mark : blockSnapshot.marks) {
+        auto boxes = extractBlockOutlineBoxes(*region, mark.pos, keepAirBox);
+        if (boxes.empty()) continue;
+        const double dx     = (static_cast<double>(mark.pos.x) + 0.5) - static_cast<double>(camPos.x);
+        const double dy     = (static_cast<double>(mark.pos.y) + 0.5) - static_cast<double>(camPos.y);
+        const double dz     = (static_cast<double>(mark.pos.z) + 0.5) - static_cast<double>(camPos.z);
+        const double distSq = dx * dx + dy * dy + dz * dz;
+        const int64_t expMs = mark.localExpiresAt
+                              ? (std::max<int64_t>)(
+                                    1,
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        mark.localExpiresAt->time_since_epoch()
+                                    ).count()
+                                )
+                              : 0;
+        candidates.push_back({mark.pos, mark.rgb, expMs, distSq, std::move(boxes)});
+    }
+    if (candidates.empty()) {
+        commitBlockFrame(nullptr);
+        return;
+    }
+
+    auto groups = core::assignBlockOwnerGroups(
+        candidates,
+        core::kMaxMaxTargets,
+        blockSnapshot.settings.blockMerge
+    );
+    if (groups.empty()) {
+        commitBlockFrame(nullptr);
+        return;
+    }
+
+    glm::mat4x4 viewRel = cam.view;
+    const double cx     = static_cast<double>(camPos.x);
+    const double cy     = static_cast<double>(camPos.y);
+    const double cz     = static_cast<double>(camPos.z);
+    const double rx     = static_cast<double>(cam.view[0][0]) * cx
+                      + static_cast<double>(cam.view[1][0]) * cy
+                      + static_cast<double>(cam.view[2][0]) * cz
+                      + static_cast<double>(cam.view[3][0]);
+    const double ry     = static_cast<double>(cam.view[0][1]) * cx
+                      + static_cast<double>(cam.view[1][1]) * cy
+                      + static_cast<double>(cam.view[2][1]) * cz
+                      + static_cast<double>(cam.view[3][1]);
+    const double rz     = static_cast<double>(cam.view[0][2]) * cx
+                      + static_cast<double>(cam.view[1][2]) * cy
+                      + static_cast<double>(cam.view[2][2]) * cz
+                      + static_cast<double>(cam.view[3][2]);
+    const double tx     = static_cast<double>(cam.view[3][0]);
+    const double ty     = static_cast<double>(cam.view[3][1]);
+    const double tz     = static_cast<double>(cam.view[3][2]);
+    const double errWorld  = std::sqrt(rx * rx + ry * ry + rz * rz);
+    const double errCamRel = std::sqrt(tx * tx + ty * ty + tz * tz);
+    const double posLen    = std::sqrt(cx * cx + cy * cy + cz * cz);
+    if (errWorld < errCamRel && posLen > 0.01) {
+        viewRel[3][0] = static_cast<float>(rx);
+        viewRel[3][1] = static_cast<float>(ry);
+        viewRel[3][2] = static_cast<float>(rz);
+    }
+
+    std::call_once(gBlockCamLogOnce, [&] {
+        logger().info(
+            "Glow block camera diag: viewPos=({:.2f},{:.2f},{:.2f}) camObjPos=({:.2f},{:.2f},{:.2f}) "
+            "|t|={:.3f} |R*p+t|={:.3f} proj22={:.5f} proj23={:.5f} proj32={:.5f} proj33={:.5f} zNear={:.4f} zFar={:.1f}",
+            camPos.x,
+            camPos.y,
+            camPos.z,
+            cam.pos.x,
+            cam.pos.y,
+            cam.pos.z,
+            errCamRel,
+            errWorld,
+            cam.proj[2][2],
+            cam.proj[2][3],
+            cam.proj[3][2],
+            cam.proj[3][3],
+            cam.zNear,
+            cam.zFar
+        );
+    });
+
+    auto sub      = std::make_shared<BlockFrameSubmission>();
+    sub->frameId  = gBlockFrameSeq.fetch_add(1, std::memory_order_relaxed);
+    sub->viewRel  = toFloatArray(viewRel);
+    sub->proj     = toFloatArray(cam.proj);
+    sub->zNear    = cam.zNear;
+    sub->zFar     = cam.zFar;
+    sub->settings = blockSnapshot.settings;
+    core::buildBlockGroupMesh(
+        groups,
+        camPos.x,
+        camPos.y,
+        camPos.z,
+        sub->vertices,
+        sub->indices,
+        sub->groups
+    );
+    if (sub->groups.empty()) {
+        commitBlockFrame(nullptr);
+    } else {
+        commitBlockFrame(std::move(sub));
+    }
+}
+
 LL_TYPE_INSTANCE_HOOK(
     RenderLevelProbe,
     ll::memory::HookPriority::Normal,
@@ -539,8 +744,9 @@ LL_TYPE_INSTANCE_HOOK(
     if (auto* builder = context.frameBuilder->get()) {
         std::call_once(gInstallOnce, [&] { installProbes(*builder); });
     }
-    const auto snapshot = gPublishedMarks.load();
-    if (!snapshot || !gGenerateTarget || !gInsertTarget || !gD3D12Installed) {
+    const auto snapshot      = gPublishedMarks.load();
+    const auto blockSnapshot = gPublishedBlocks.load();
+    if ((!snapshot && !blockSnapshot) || !gD3D12Installed) {
         origin(context, frame);
         return;
     }
@@ -561,13 +767,25 @@ LL_TYPE_INSTANCE_HOOK(
     });
     if (view != views.end()) camera = *view->mViewData->mCameraPos;
 
-    FrameSelection selection{*snapshot, camera, client->getRenderPlayerModel() ? nullptr : player, {}};
-    auto*          previous = std::exchange(tlFrameSelection, &selection);
-    tlHiddenBodies.clear();
-    origin(context, frame);
-    tlHiddenBodies.clear();
-    tlFrameSelection = previous;
-    finishFrame(snapshot, selection);
+    if (snapshot && gGenerateTarget && gInsertTarget) {
+        FrameSelection selection{*snapshot, camera, client->getRenderPlayerModel() ? nullptr : player, {}};
+        auto*          previous = std::exchange(tlFrameSelection, &selection);
+        tlHiddenBodies.clear();
+        origin(context, frame);
+        tlHiddenBodies.clear();
+        tlFrameSelection = previous;
+        finishFrame(snapshot, selection);
+    } else {
+        origin(context, frame);
+    }
+
+    if (blockSnapshot) {
+        BlockSource* region = client->getRegion();
+        if (!region) region = &player->getDimension().getBlockSourceFromMainChunkSource();
+        submitBlockFrameForView(*blockSnapshot, region, camera, &context.camera);
+    } else {
+        commitBlockFrame(nullptr);
+    }
 }
 
 } // namespace
@@ -601,8 +819,22 @@ void publishMarks(std::vector<OutlineMark> ids, core::OutlineSettings settings) 
     }
 }
 
+void publishBlockMarks(std::vector<BlockOutlineMark> marks, core::OutlineSettings settings) {
+    std::lock_guard lock(gBlockSelectionMutex);
+    const auto      previous = gPublishedBlocks.load();
+    if (marks.empty()) {
+        gPublishedBlocks.store(nullptr);
+        commitBlockFrame(nullptr);
+    } else if (!previous || previous->marks != marks || previous->settings != settings) {
+        gPublishedBlocks.store(
+            std::make_shared<BlockMarkSnapshot const>(BlockMarkSnapshot{std::move(marks), settings})
+        );
+    }
+}
+
 void enableDrawCapture() {
     enableCloudOutline();
+    SetupCameraProbe::hook();
     RenderLevelProbe::hook();
     const auto detailed = CaptureLegacyRender::hook();
     const auto simple   = CaptureLegacyRenderSimple::hook();
@@ -616,6 +848,7 @@ void disableDrawCapture() {
     CaptureLegacyRenderSimple::unhook();
     CaptureLegacyRender::unhook();
     RenderLevelProbe::unhook();
+    SetupCameraProbe::unhook();
     if (gTryAddTarget) ll::memory::unhook(gTryAddTarget, ll::memory::toFuncPtr(&tryAddActor));
     if (gAttachableTarget) ll::memory::unhook(gAttachableTarget, ll::memory::toFuncPtr(&submitAttachable));
     if (gInvisibleTarget) ll::memory::unhook(gInvisibleTarget, ll::memory::toFuncPtr(&invisible));

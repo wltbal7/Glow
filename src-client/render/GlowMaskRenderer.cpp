@@ -28,11 +28,13 @@ struct SelectedActor {
     std::optional<std::chrono::steady_clock::time_point> localExpiresAt;
 };
 
-std::mutex                              gMatrixMutex;
-std::map<int64_t, SelectedActor>        gSelectedActors;
-core::OutlineSettings                   gLiveSettings;
-std::atomic<uint64_t>                   gModelTableGeneration{1};
-std::shared_ptr<ActiveModelTable const> gActiveModelTable = std::make_shared<ActiveModelTable const>();
+std::mutex                                    gMatrixMutex;
+std::map<int64_t, SelectedActor>              gSelectedActors;
+core::OutlineSettings                         gLiveSettings;
+std::shared_ptr<BlockFrameSubmission const>   gPendingBlockFrame;
+std::atomic_bool                              gObservedReverseDepth{true};
+std::atomic<uint64_t>                         gModelTableGeneration{1};
+std::shared_ptr<ActiveModelTable const>       gActiveModelTable = std::make_shared<ActiveModelTable const>();
 
 Color styleColor(size_t index) {
     constexpr Color palette[]{
@@ -82,6 +84,11 @@ void rebuildModelTableLocked() {
 }
 
 } // namespace
+
+void commitBlockFrame(std::shared_ptr<BlockFrameSubmission const> frame) {
+    std::lock_guard lock(gMatrixMutex);
+    gPendingBlockFrame = std::move(frame);
+}
 
 void commitFrameSelection(
     std::span<OutlineMark const>           selectedMarks,
@@ -178,7 +185,9 @@ std::unordered_map<ID3D12PipelineState*, std::shared_ptr<MaskPipeline const>> gC
 std::mutex                                              gMaskMutex;
 std::map<SurfaceKey, std::shared_ptr<FrameMasks>>       gSurfaces;
 std::unordered_map<SIZE_T, SceneView>                   gSceneViews;
+bool                                                    gSawMsaaResolveThisFrame{};
 size_t                                                  gLastCompositeCount{};
+size_t                                                  gLastBlockCompositeCount{};
 
 SurfaceKey surfaceOf(D3D12_RESOURCE_DESC const& info, ID3D12Device* device = nullptr) {
     return {static_cast<UINT>(info.Width), info.Height, info.SampleDesc.Count, info.SampleDesc.Quality, device};
@@ -188,11 +197,107 @@ bool hasOwners(FrameMasks const& pool) {
     return std::ranges::any_of(pool.owners, [](auto const& owner) { return owner.has_value(); });
 }
 
-void reportComposites(size_t count) {
-    if (gLastCompositeCount != count) {
-        gLastCompositeCount = count;
-        logRender(fmt::format("Glow: composited {} entity outlines", count));
+bool hasPendingBlocksLocked() {
+    std::lock_guard selectionLock(gMatrixMutex);
+    return gPendingBlockFrame && !gPendingBlockFrame->groups.empty();
+}
+
+void reportComposites(size_t entityCount, size_t blockCount) {
+    if (gLastCompositeCount != entityCount || gLastBlockCompositeCount != blockCount) {
+        gLastCompositeCount      = entityCount;
+        gLastBlockCompositeCount = blockCount;
+        if (blockCount == 0) {
+            logRender(fmt::format("Glow: composited {} entity outlines", entityCount));
+        } else {
+            logRender(fmt::format("Glow: composited {} entity outlines, {} block groups", entityCount, blockCount));
+        }
     }
+}
+
+std::array<float, 16> normalizeProjForDepth(
+    std::array<float, 16> proj,
+    float                 zNear,
+    bool                  reverseDepth
+) noexcept {
+    const float zNearSafe = (std::max)(zNear, 1e-3f);
+    auto        ndcZ      = [&](float zView) noexcept {
+        const float zClip = proj[8 + 2] * zView + proj[12 + 2];
+        const float wClip = proj[8 + 3] * zView + proj[12 + 3];
+        return std::abs(wClip) > 1e-8f ? (zClip / wClip) : 0.0f;
+    };
+    float zNearNdc = ndcZ(-zNearSafe);
+    float zFarNdc  = ndcZ(-1e5f);
+    if (zNearNdc < -0.2f || zFarNdc < -0.2f) {
+        for (size_t col = 0; col < 4; ++col) {
+            proj[col * 4 + 2] = 0.5f * proj[col * 4 + 2] + 0.5f * proj[col * 4 + 3];
+        }
+        zNearNdc = ndcZ(-zNearSafe);
+        zFarNdc  = ndcZ(-1e5f);
+    }
+    const bool isProjReverse = zNearNdc > zFarNdc;
+    if (isProjReverse != reverseDepth) {
+        for (size_t col = 0; col < 4; ++col) {
+            proj[col * 4 + 2] = proj[col * 4 + 3] - proj[col * 4 + 2];
+        }
+    }
+    return proj;
+}
+
+std::array<float, 16> multiplyMat4ColMajor(
+    std::array<float, 16> const& a,
+    std::array<float, 16> const& b
+) noexcept {
+    std::array<float, 16> out{};
+    for (size_t col = 0; col < 4; ++col) {
+        for (size_t row = 0; row < 4; ++row) {
+            float sum = 0.0f;
+            for (size_t k = 0; k < 4; ++k) {
+                sum += a[k * 4 + row] * b[col * 4 + k];
+            }
+            out[col * 4 + row] = sum;
+        }
+    }
+    return out;
+}
+
+std::array<float, 2> computeWidthProjectionFromMatrix(
+    ModelMatrix const& projection,
+    float              height,
+    bool               reverseDepth,
+    bool               viewProjection
+) {
+    constexpr std::array<float, 2> fallback{1.0f, 0.0f};
+    for (float value : projection) {
+        if (!std::isfinite(value)) return fallback;
+    }
+
+    float a     = projection[10];
+    float c     = projection[11];
+    float focal = std::abs(projection[5]);
+    if (viewProjection) {
+        const auto wx = projection[3];
+        const auto wy = projection[7];
+        const auto wz = projection[11];
+        c             = std::hypot(wx, wy, wz);
+        if (c <= 0.0f) return fallback;
+        a     = (projection[2] * wx + projection[6] * wy + projection[10] * wz) / c;
+        focal = std::hypot(projection[1], projection[5], projection[9]);
+    } else if (projection[2] != 0.0f || projection[6] != 0.0f || projection[3] != 0.0f || projection[7] != 0.0f) {
+        return fallback;
+    }
+
+    const float b           = projection[14];
+    const float d           = projection[15];
+    const float determinant = b * c - a * d;
+    constexpr float worldWidth = 0.025f;
+    const float focalPixels = focal * (height * 0.5f);
+    if (std::abs(determinant) < 1e-8f || focalPixels == 0.0f) return fallback;
+
+    const float scale = focalPixels * worldWidth / determinant;
+    const std::array<float, 2> width =
+        reverseDepth ? std::array<float, 2>{(c - a) * scale, -c * scale}
+                     : std::array<float, 2>{-a * scale, c * scale};
+    return std::isfinite(width[0]) && std::isfinite(width[1]) ? width : fallback;
 }
 
 bool isSlimeShellMaterial(D3D12_GRAPHICS_PIPELINE_STATE_DESC const& pipeline) {
@@ -267,7 +372,9 @@ bool initializeMask(
             {queueOutlineTiles, sizeof(queueOutlineTiles)},
             {outlineTileVertex, sizeof(outlineTileVertex)},
             outlines,
-            maskCoverageFormat(*device, kSceneFormat, {1, 0})
+            maskCoverageFormat(*device, kSceneFormat, {1, 0}),
+            {blockMaskVertex, sizeof(blockMaskVertex)},
+            {solidMeshCoveragePixel, sizeof(solidMeshCoveragePixel)}
         );
         if (SUCCEEDED(status)) {
             outline.mask = std::move(pass);
@@ -326,8 +433,28 @@ FrameMasks* pendingSurfaceLocked(ID3D12Resource& source, D3D12_RESOURCE_DESC con
         }
         return match->second.get();
     }
-    if (idle) reportComposites(0);
+    if (idle && !hasPendingBlocksLocked()) reportComposites(0, 0);
     return nullptr;
+}
+
+FrameMasks* acquireBlockSurfaceLocked(
+    ID3D12GraphicsCommandList& list,
+    ID3D12Resource&            target,
+    D3D12_RESOURCE_DESC const& desc
+) {
+    ComPtr<ID3D12Device> device;
+    if (FAILED(target.GetDevice(IID_PPV_ARGS(&device))) || !device) return nullptr;
+    const auto surface  = surfaceOf(desc, device.Get());
+    auto [pos, created] = gSurfaces.try_emplace(surface);
+    if (!pos->second) pos->second = std::make_shared<FrameMasks>();
+    auto& pool = *pos->second;
+    if (!initializeMask(surface, pool, gObservedReverseDepth.load(std::memory_order_relaxed), list)) {
+        if (created) gSurfaces.erase(pos);
+        return nullptr;
+    }
+    if (!pool.clearForDrawing) return nullptr;
+    if (!hasOwners(pool)) pool.sceneTarget = &target;
+    return &pool;
 }
 
 void compositeFrameLocked(
@@ -337,23 +464,30 @@ void compositeFrameLocked(
     FrameMasks&                outline
 ) {
     if (!outline.mask.ready()) return;
-    if (outline.clearForDrawing && !hasOwners(outline)) return;
+    std::lock_guard selectionLock(gMatrixMutex);
+    auto            blockFrame = gPendingBlockFrame;
+    if (outline.clearForDrawing && !hasOwners(outline) && (!blockFrame || blockFrame->groups.empty())) return;
 
-    auto* const device = outline.device.Get();
-    const auto  target = outline.compositeTarget->GetCPUDescriptorHandleForHeapStart();
-
-    std::lock_guard          selectionLock(gMatrixMutex);
+    auto* const              device = outline.device.Get();
+    const auto               target = outline.compositeTarget->GetCPUDescriptorHandleForHeapStart();
     const RecordingMaskGuard guard;
     outline.recorded.insert(&list);
 
-    size_t composites = 0;
+    size_t entityComposites = 0;
+    size_t blockComposites  = 0;
+    bool   drewBlocks       = false;
     if (outline.clearForDrawing) {
         const auto localStyle = client::currentClientStyle();
         if (localStyle.enabled) {
-            const auto              nowSteady = std::chrono::steady_clock::now();
+            const auto            nowSteady   = std::chrono::steady_clock::now();
+            const int64_t         nowSteadyMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                    nowSteady.time_since_epoch()
+                                                ).count();
             std::array<UINT, 256> palette{};
+            std::array<bool, 254> usedSlots{};
             for (size_t index = 0; index < outline.owners.size(); ++index) {
                 if (!outline.owners[index]) continue;
+                if (index < usedSlots.size()) usedSlots[index] = true;
                 const auto actor = gSelectedActors.find(*outline.owners[index]);
                 if (actor == gSelectedActors.end() || actor->second.colorIndex != index) continue;
                 float alphaScale = 1.0f;
@@ -373,14 +507,76 @@ void compositeFrameLocked(
                 );
                 if (entry == 0u) continue;
                 palette[index] = entry;
-                ++composites;
+                ++entityComposites;
             }
-            if (composites != 0) {
+
+            std::vector<GlowMaskPass::BlockMaskDraw> blockDraws;
+            if (blockFrame && !blockFrame->groups.empty() && device) {
+                const auto normProj = normalizeProjForDepth(
+                    blockFrame->proj,
+                    blockFrame->zNear,
+                    outline.reverseDepth
+                );
+                const auto vp = multiplyMat4ColMajor(normProj, blockFrame->viewRel);
+
+                size_t nextSlot = 0;
+                for (auto const& group : blockFrame->groups) {
+                    while (nextSlot < usedSlots.size() && usedSlots[nextSlot]) ++nextSlot;
+                    if (nextSlot >= usedSlots.size()) break;
+
+                    float alphaScale = 1.0f;
+                    if (group.expiresAtMs > 0) {
+                        const int64_t remMs = group.expiresAtMs - nowSteadyMs;
+                        if (remMs <= 0) continue;
+                        alphaScale = core::computeExpiryPulseAlpha(remMs);
+                    }
+                    const auto c     = core::unpackRgb(group.rgb);
+                    const auto entry = core::packPaletteEntry(c.red, c.green, c.blue, alphaScale);
+                    if (entry == 0u) continue;
+
+                    palette[nextSlot]   = entry;
+                    usedSlots[nextSlot] = true;
+                    blockDraws.push_back({
+                        static_cast<UINT>(nextSlot + 1u),
+                        group.startIndex,
+                        group.indexCount
+                    });
+                    ++nextSlot;
+                    ++blockComposites;
+                }
+
+                if (!blockDraws.empty()) {
+                    if (outline.mask.drawBlockGroups(
+                            list,
+                            *device,
+                            vp,
+                            blockFrame->vertices,
+                            blockFrame->indices,
+                            blockDraws
+                        )) {
+                        drewBlocks = true;
+                        if (!outline.widthProjection) {
+                            outline.widthProjection = computeWidthProjectionFromMatrix(
+                                normProj,
+                                static_cast<float>(outline.mask.height()),
+                                outline.reverseDepth,
+                                false
+                            );
+                        }
+                    } else {
+                        blockComposites = 0;
+                    }
+                }
+            }
+
+            if (entityComposites + blockComposites != 0) {
                 device->CreateRenderTargetView(&destination, nullptr, target);
                 if (destinationState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
                     transitionSceneTarget(list, destination, destinationState, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 }
-                const auto effective = core::applyClientStyleOverrides(gLiveSettings, localStyle);
+                const auto& baseSettings =
+                    (!gSelectedActors.empty() || !blockFrame) ? gLiveSettings : blockFrame->settings;
+                const auto effective = core::applyClientStyleOverrides(baseSettings, localStyle);
                 outline.mask.composite(
                     list,
                     target,
@@ -403,14 +599,14 @@ void compositeFrameLocked(
     if (!outline.clearForDrawing) {
         outline.mask.begin(list, outline.reverseDepth);
         outline.clearForDrawing = true;
-    } else if (hasOwners(outline)) {
+    } else if (hasOwners(outline) || drewBlocks) {
         outline.mask.clear(list, outline.reverseDepth);
     }
 
     outline.owners.fill(std::nullopt);
     outline.widthProjection.reset();
     outline.epoch.fetch_add(1, std::memory_order_release);
-    reportComposites(composites);
+    reportComposites(entityComposites, blockComposites);
 }
 
 void markOwnerRegistered(CommandListState& state, uint16_t colorIndex) noexcept {
@@ -491,6 +687,17 @@ void onCreatePipeline(
     D3D12_GRAPHICS_PIPELINE_STATE_DESC const* scene,
     ID3D12PipelineState*                      result
 ) {
+    if (scene->NumRenderTargets == 1 && scene->RTVFormats[0] == kSceneFormat
+        && (scene->DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT || scene->DSVFormat == DXGI_FORMAT_D32_FLOAT)
+        && scene->DepthStencilState.DepthEnable) {
+        const auto func = scene->DepthStencilState.DepthFunc;
+        if (func == D3D12_COMPARISON_FUNC_GREATER || func == D3D12_COMPARISON_FUNC_GREATER_EQUAL) {
+            gObservedReverseDepth.store(true, std::memory_order_relaxed);
+        } else if (func == D3D12_COMPARISON_FUNC_LESS || func == D3D12_COMPARISON_FUNC_LESS_EQUAL) {
+            gObservedReverseDepth.store(false, std::memory_order_relaxed);
+        }
+    }
+
     const auto modelOffset = modelOffsetForMaskPipeline(*scene);
     if (!modelOffset) return;
 
@@ -595,37 +802,7 @@ std::array<float, 2> computeWidthProjection(
 
     ModelMatrix projection{};
     std::memcpy(projection.data(), arena->bytes + (binding - arena->start), sizeof(projection));
-    for (float value : projection) {
-        if (!std::isfinite(value)) return fallback;
-    }
-
-    float a     = projection[10];
-    float c     = projection[11];
-    float focal = std::abs(projection[5]);
-    if (viewProjection) {
-        const auto wx = projection[3];
-        const auto wy = projection[7];
-        const auto wz = projection[11];
-        c             = std::hypot(wx, wy, wz);
-        if (c <= 0.0f) return fallback;
-        a     = (projection[2] * wx + projection[6] * wy + projection[10] * wz) / c;
-        focal = std::hypot(projection[1], projection[5], projection[9]);
-    } else if (projection[2] != 0.0f || projection[6] != 0.0f || projection[3] != 0.0f || projection[7] != 0.0f) {
-        return fallback;
-    }
-
-    const float b           = projection[14];
-    const float d           = projection[15];
-    const float determinant = b * c - a * d;
-    constexpr float worldWidth = 0.025f;
-    const float focalPixels = focal * (height * 0.5f);
-    if (std::abs(determinant) < 1e-8f || focalPixels == 0.0f) return fallback;
-
-    const float scale = focalPixels * worldWidth / determinant;
-    const std::array<float, 2> width =
-        reverseDepth ? std::array<float, 2>{(c - a) * scale, -c * scale}
-                     : std::array<float, 2>{-a * scale, c * scale};
-    return std::isfinite(width[0]) && std::isfinite(width[1]) ? width : fallback;
+    return computeWidthProjectionFromMatrix(projection, height, reverseDepth, viewProjection);
 }
 
 void flushMaskBatch(ID3D12GraphicsCommandList* list, CommandListState& state) {
@@ -872,8 +1049,15 @@ void onResolveSurface(
     D3D12_RESOURCE_DESC const& srcDesc
 ) {
     std::lock_guard lock(gMaskMutex);
+    gSawMsaaResolveThisFrame = true;
     if (auto* pool = pendingSurfaceLocked(source, srcDesc)) {
         compositeFrameLocked(list, destination, D3D12_RESOURCE_STATE_RESOLVE_DEST, *pool);
+        return;
+    }
+    if (srcDesc.Width >= 256 && srcDesc.Height >= 256 && hasPendingBlocksLocked()) {
+        if (auto* pool = acquireBlockSurfaceLocked(list, source, srcDesc)) {
+            compositeFrameLocked(list, destination, D3D12_RESOURCE_STATE_RESOLVE_DEST, *pool);
+        }
     }
 }
 
@@ -883,8 +1067,15 @@ void onPresentBarrier(
     D3D12_RESOURCE_DESC const& desc
 ) {
     std::lock_guard lock(gMaskMutex);
+    const bool      hadMsaaResolve = std::exchange(gSawMsaaResolveThisFrame, false);
     if (auto* pool = pendingSurfaceLocked(resource, desc)) {
         compositeFrameLocked(list, resource, D3D12_RESOURCE_STATE_RENDER_TARGET, *pool);
+        return;
+    }
+    if (!hadMsaaResolve && desc.Width >= 256 && desc.Height >= 256 && hasPendingBlocksLocked()) {
+        if (auto* pool = acquireBlockSurfaceLocked(list, resource, desc)) {
+            compositeFrameLocked(list, resource, D3D12_RESOURCE_STATE_RENDER_TARGET, *pool);
+        }
     }
 }
 
@@ -937,6 +1128,7 @@ void clearRendererState() {
     {
         std::lock_guard lock(gMatrixMutex);
         gSelectedActors.clear();
+        gPendingBlockFrame.reset();
         gActiveModelTable = std::make_shared<ActiveModelTable const>();
         gModelTableGeneration.fetch_add(1, std::memory_order_release);
     }
@@ -944,7 +1136,9 @@ void clearRendererState() {
         std::lock_guard lock(gMaskMutex);
         gSurfaces.clear();
         gSceneViews.clear();
-        gLastCompositeCount = 0;
+        gSawMsaaResolveThisFrame = false;
+        gLastCompositeCount      = 0;
+        gLastBlockCompositeCount = 0;
     }
     {
         std::lock_guard lock(gMaterialMutex);

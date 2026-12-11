@@ -18,20 +18,26 @@
 
 namespace glow::core {
 
-inline constexpr uint32_t kMinMaxTargets       = 1;
-inline constexpr uint32_t kMaxMaxTargets       = 254;
-inline constexpr uint32_t kDefaultMaxTargets   = 32;
-inline constexpr uint32_t kEraseMarkSentinel   = 0x01000000u;
-inline constexpr size_t   kMaxTagRuleLength    = 128;
-inline constexpr size_t   kMaxRuleKeyLength    = 256;
-inline constexpr uint64_t kMaxMarkDurationMs   = 365ull * 24ull * 60ull * 60ull * 1000ull;
-inline constexpr float    kMaxRuleDistance     = 1024.0f;
-inline constexpr int64_t  kExpiryBlinkWindowMs = 2000;
+inline constexpr uint32_t kMinMaxTargets         = 1;
+inline constexpr uint32_t kMaxMaxTargets         = 254;
+inline constexpr uint32_t kDefaultMaxTargets     = 32;
+inline constexpr uint32_t kEraseMarkSentinel     = 0x01000000u;
+inline constexpr size_t   kMaxTagRuleLength      = 128;
+inline constexpr size_t   kMaxRuleKeyLength      = 256;
+inline constexpr uint64_t kMaxMarkDurationMs     = 365ull * 24ull * 60ull * 60ull * 1000ull;
+inline constexpr float    kMaxRuleDistance       = 1024.0f;
+inline constexpr int64_t  kExpiryBlinkWindowMs   = 2000;
+inline constexpr float    kDefaultBlockRuleDistance = 16.0f;
+inline constexpr float    kMaxBlockRuleDistance  = 48.0f;
+inline constexpr uint32_t kMaxBlockFillVolume    = 4096u;
+inline constexpr size_t   kMaxSyncedBlocksPerViewer = 1024u;
 
 struct OutlineSettings {
     bool     darkEdge{true};
     bool     halo{false};
     uint32_t maxTargets{kDefaultMaxTargets};
+    bool     blockMerge{true};
+    bool     blockClearOnBreak{true};
 
     bool operator==(OutlineSettings const&) const = default;
 };
@@ -96,6 +102,84 @@ struct ResolvedMark {
     GlowRgbV1 color{};
     int64_t   expiresAtMs{0};
 };
+
+struct BlockCoordKey {
+    int32_t dimension{};
+    int32_t x{};
+    int32_t y{};
+    int32_t z{};
+
+    auto operator<=>(BlockCoordKey const&) const = default;
+};
+
+struct BlockMarkKey {
+    GlowPlayerKeyV1 viewer{};
+    BlockCoordKey   pos{};
+};
+
+struct StoredBlockMark {
+    BlockCoordKey pos{};
+    GlowRgbV1     color{};
+    int64_t       expiresAtMs{0};
+
+    bool operator==(StoredBlockMark const& other) const noexcept {
+        return pos == other.pos && color.red == other.color.red && color.green == other.color.green
+            && color.blue == other.color.blue && expiresAtMs == other.expiresAtMs;
+    }
+};
+
+struct BlockAutoRuleSpec {
+    std::string blockType;
+    float       maxDistance{0.0f};
+
+    bool operator==(BlockAutoRuleSpec const&) const = default;
+};
+
+struct BlockAutoRuleKey {
+    GlowPlayerKeyV1   viewer{};
+    BlockAutoRuleSpec spec;
+};
+
+struct StoredBlockAutoRule {
+    GlowPlayerKeyV1   viewer{};
+    std::string       ruleKey;
+    BlockAutoRuleSpec spec;
+    GlowRgbV1         color{};
+
+    bool operator==(StoredBlockAutoRule const& other) const noexcept {
+        return viewer.first == other.viewer.first && viewer.second == other.viewer.second && ruleKey == other.ruleKey
+            && spec == other.spec && color.red == other.color.red && color.green == other.color.green
+            && color.blue == other.color.blue;
+    }
+};
+
+struct ResolvedBlockMark {
+    BlockCoordKey pos{};
+    GlowRgbV1     color{};
+    int64_t       expiresAtMs{0};
+
+    bool operator==(ResolvedBlockMark const& other) const noexcept {
+        return pos == other.pos && color.red == other.color.red && color.green == other.color.green
+            && color.blue == other.color.blue && expiresAtMs == other.expiresAtMs;
+    }
+};
+
+constexpr bool isValidBlockCoord(BlockCoordKey const& pos) noexcept {
+    return pos.x >= -30'000'000 && pos.x <= 30'000'000 && pos.z >= -30'000'000 && pos.z <= 30'000'000
+        && pos.y >= -1024 && pos.y <= 2048;
+}
+
+constexpr bool isValidBlockPos(GlowBlockPosV1 pos) noexcept {
+    return isValidBlockCoord({pos.dimension, pos.x, pos.y, pos.z});
+}
+
+constexpr BlockCoordKey toBlockCoordKey(GlowBlockPosV1 pos) noexcept {
+    return {pos.dimension, pos.x, pos.y, pos.z};
+}
+
+constexpr GlowBlockPosV1 toApiBlockPos(BlockCoordKey const& pos) noexcept {
+    return {pos.dimension, pos.x, pos.y, pos.z};
+}
 
 using ViewerIdentity = std::pair<uint64_t, uint64_t>;
 using TargetIdentity = std::tuple<uint32_t, uint64_t, uint64_t>;
@@ -164,7 +248,7 @@ inline std::string_view trimAsciiWs(std::string_view text) noexcept {
     return text;
 }
 
-inline std::optional<std::string> normalizeEntityType(std::string_view raw) {
+inline std::optional<std::string> normalizeNamespacedIdentifier(std::string_view raw) {
     auto trimmed = trimAsciiWs(raw);
     if (trimmed.size() >= 2 && trimmed.front() == '"' && trimmed.back() == '"') {
         trimmed = trimAsciiWs(trimmed.substr(1, trimmed.size() - 2));
@@ -186,6 +270,14 @@ inline std::optional<std::string> normalizeEntityType(std::string_view raw) {
     if (lower.size() > kMaxTagRuleLength) return std::nullopt;
     if (lower.find(':') == lower.size() - 1) return std::nullopt;
     return lower;
+}
+
+inline std::optional<std::string> normalizeEntityType(std::string_view raw) {
+    return normalizeNamespacedIdentifier(raw);
+}
+
+inline std::optional<std::string> normalizeBlockType(std::string_view raw) {
+    return normalizeNamespacedIdentifier(raw);
 }
 
 inline float roundDistanceValue(float value) noexcept {
@@ -245,6 +337,37 @@ inline bool isValidAutoRuleSpec(AutoRuleSpec const& spec) noexcept {
 
 inline bool isValidAutoRuleKey(AutoRuleKey const& rule) noexcept {
     return (isWildcardPlayerKey(rule.viewer) || isValidPlayerKey(rule.viewer)) && isValidAutoRuleSpec(rule.spec);
+}
+
+inline float effectiveBlockRuleDistance(BlockAutoRuleSpec const& spec) noexcept {
+    if (!std::isfinite(spec.maxDistance) || spec.maxDistance <= 0.0f) return kDefaultBlockRuleDistance;
+    const float rounded = roundDistanceValue(spec.maxDistance);
+    return rounded > 0.0f ? rounded : kDefaultBlockRuleDistance;
+}
+
+inline std::string canonicalBlockRuleKey(BlockAutoRuleSpec const& spec) {
+    return "block=" + spec.blockType + ",range=" + formatRuleDistance(effectiveBlockRuleDistance(spec));
+}
+
+inline bool isValidBlockAutoRuleSpec(BlockAutoRuleSpec const& spec) noexcept {
+    if (spec.blockType.empty()) return false;
+    const auto norm = normalizeBlockType(spec.blockType);
+    if (!norm || *norm != spec.blockType) return false;
+    if (spec.maxDistance != 0.0f) {
+        if (!std::isfinite(spec.maxDistance) || spec.maxDistance <= 0.0f || spec.maxDistance > kMaxBlockRuleDistance) {
+            return false;
+        }
+        if (roundDistanceValue(spec.maxDistance) <= 0.0f) return false;
+    }
+    return canonicalBlockRuleKey(spec).size() <= kMaxRuleKeyLength;
+}
+
+inline bool isValidBlockAutoRuleKey(BlockAutoRuleKey const& rule) noexcept {
+    return (isWildcardPlayerKey(rule.viewer) || isValidPlayerKey(rule.viewer)) && isValidBlockAutoRuleSpec(rule.spec);
+}
+
+constexpr bool isValidBlockMarkKey(BlockMarkKey const& mark) noexcept {
+    return isValidPlayerKey(mark.viewer) && isValidBlockCoord(mark.pos);
 }
 
 inline std::optional<AutoRuleSpec> parseAutoRuleExpression(std::string_view raw) {

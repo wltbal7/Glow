@@ -476,6 +476,120 @@ struct StyleUiApply final : PacketBase<StyleUiApply> {
     }
 };
 
+struct BlockUpdate final : PacketBase<BlockUpdate> {
+    static constexpr std::string_view CustomPacketId{"glow:block_update"};
+    static constexpr uint32_t         PacketVersion{1};
+    static constexpr PacketSide       Side{PacketSide::Client};
+    static constexpr bool             Optional{true};
+
+    uint64_t                              nonce{};
+    uint64_t                              sequence{};
+    uint32_t                              flags{};
+    std::vector<core::BlockRuntimeChange> changes;
+
+    void write(BinaryStream& stream) const override {
+        stream.writeUnsignedInt64(nonce, "nonce", nullptr);
+        stream.writeUnsignedInt64(sequence, "sequence", nullptr);
+        stream.writeUnsignedVarInt(flags, "flags", nullptr);
+        stream.writeUnsignedVarInt(static_cast<uint32_t>(changes.size()), "count", nullptr);
+        for (auto const& change : changes) {
+            stream.writeVarInt(change.pos.dimension, "dimension", nullptr);
+            stream.writeVarInt(change.pos.x, "x", nullptr);
+            stream.writeVarInt(change.pos.y, "y", nullptr);
+            stream.writeVarInt(change.pos.z, "z", nullptr);
+            stream.writeUnsignedVarInt(change.binding.rgb, "rgb", nullptr);
+            stream.writeUnsignedInt64(change.binding.remainingMs, "remainingMs", nullptr);
+        }
+    }
+
+    Bedrock::Result<void> read(ReadOnlyBinaryStream& stream) override {
+        const auto token = stream.getUnsignedInt64();
+        const auto index = stream.getUnsignedInt64();
+        const auto bits  = stream.getUnsignedVarInt();
+        const auto count = stream.getUnsignedVarInt();
+        if (!token || !*token || !index || !*index || !bits || (*bits & ~15u)
+            || !count || *count > core::kSyncPacketRows) {
+            return invalidPacket();
+        }
+        nonce    = *token;
+        sequence = *index;
+        flags    = *bits;
+        changes.clear();
+        changes.reserve(*count);
+        for (uint32_t i = 0; i < *count; ++i) {
+            const auto dim = stream.getVarInt();
+            const auto x   = stream.getVarInt();
+            const auto y   = stream.getVarInt();
+            const auto z   = stream.getVarInt();
+            const auto rgb = stream.getUnsignedVarInt();
+            const auto rem = stream.getUnsignedInt64();
+            if (!dim || !x || !y || !z || !rgb || !rem || *rgb > core::kEraseMarkSentinel
+                || *rem > core::kMaxMarkDurationMs || (*rgb == core::kEraseMarkSentinel && *rem != 0)) {
+                return invalidPacket();
+            }
+            const core::BlockCoordKey pos{*dim, *x, *y, *z};
+            if (!core::isValidBlockCoord(pos)) return invalidPacket();
+            changes.push_back({pos, {*rgb, *rem}});
+        }
+        return stream.ensureReadCompleted();
+    }
+};
+
+struct BlockMarkRequest final : PacketBase<BlockMarkRequest> {
+    static constexpr std::string_view CustomPacketId{"glow:block_mark_request"};
+    static constexpr uint32_t         PacketVersion{1};
+    static constexpr PacketSide       Side{PacketSide::Server};
+    static constexpr bool             Optional{true};
+
+    uint64_t            nonce{};
+    uint64_t            id{};
+    GlowPlayerKeyV1     viewer{};
+    core::BlockCoordKey pos{};
+    uint32_t            rgb{};
+    uint64_t            durationMs{};
+
+    void write(BinaryStream& stream) const override {
+        stream.writeUnsignedInt64(nonce, "nonce", nullptr);
+        stream.writeUnsignedInt64(id, "request", nullptr);
+        stream.writeUnsignedInt64(viewer.first, "viewerFirst", nullptr);
+        stream.writeUnsignedInt64(viewer.second, "viewerSecond", nullptr);
+        stream.writeVarInt(pos.dimension, "dimension", nullptr);
+        stream.writeVarInt(pos.x, "x", nullptr);
+        stream.writeVarInt(pos.y, "y", nullptr);
+        stream.writeVarInt(pos.z, "z", nullptr);
+        stream.writeUnsignedVarInt(rgb, "rgbOrClear", nullptr);
+        stream.writeUnsignedInt64(durationMs, "durationMs", nullptr);
+    }
+
+    Bedrock::Result<void> read(ReadOnlyBinaryStream& stream) override {
+        const auto token   = stream.getUnsignedInt64();
+        const auto request = stream.getUnsignedInt64();
+        const auto first   = stream.getUnsignedInt64();
+        const auto second  = stream.getUnsignedInt64();
+        const auto dim     = stream.getVarInt();
+        const auto x       = stream.getVarInt();
+        const auto y       = stream.getVarInt();
+        const auto z       = stream.getVarInt();
+        const auto color   = stream.getUnsignedVarInt();
+        const auto ttl     = stream.getUnsignedInt64();
+        if (!token || !*token || !request || !*request || !first || !second
+            || !dim || !x || !y || !z || !color || !ttl || *color > core::kEraseMarkSentinel
+            || *ttl > core::kMaxMarkDurationMs || (*color == core::kEraseMarkSentinel && *ttl != 0)) {
+            return invalidPacket();
+        }
+        const GlowPlayerKeyV1     vk{*first, *second};
+        const core::BlockCoordKey bp{*dim, *x, *y, *z};
+        if (!core::isValidPlayerKey(vk) || !core::isValidBlockCoord(bp)) return invalidPacket();
+        nonce      = *token;
+        id         = *request;
+        viewer     = vk;
+        pos        = bp;
+        rgb        = *color;
+        durationMs = *ttl;
+        return stream.ensureReadCompleted();
+    }
+};
+
 struct HelloRequest {
     NetworkIdentifier network;
     SubClientId       subId;
@@ -483,16 +597,20 @@ struct HelloRequest {
 };
 
 struct Session {
-    HelloRequest                         peer;
-    Clock::time_point                    accepted;
-    uint64_t                             sequence{};
-    core::RuntimeWorldView               sent;
-    uint64_t                             lastRequest{};
-    uint64_t                             markSequence{};
-    core::PersistentMarks                sentMarks;
-    std::map<int64_t, int64_t>           sentExpiries;
-    std::map<core::TargetIdentity, int64_t> sentMarkExpiries;
-    Clock::time_point                    lastStyleUi{};
+    HelloRequest                                            peer;
+    Clock::time_point                                       accepted;
+    uint64_t                                                sequence{};
+    core::RuntimeWorldView                                  sent;
+    uint64_t                                                lastRequest{};
+    uint64_t                                                markSequence{};
+    core::PersistentMarks                                   sentMarks;
+    std::map<int64_t, int64_t>                              sentExpiries;
+    std::map<core::TargetIdentity, int64_t>                 sentMarkExpiries;
+    Clock::time_point                                       lastStyleUi{};
+    uint64_t                                                blockSequence{};
+    bool                                                    sentBlockMerge{true};
+    bool                                                    sentBlockClearOnBreak{true};
+    std::map<core::BlockCoordKey, std::pair<uint32_t, int64_t>> sentBlocks;
 };
 
 struct QueuedMarkRequest {
@@ -500,6 +618,12 @@ struct QueuedMarkRequest {
     SubClientId       subId;
     MarkRequest       request;
     uint64_t          durationMs{};
+};
+
+struct QueuedBlockMarkRequest {
+    NetworkIdentifier network;
+    SubClientId       subId;
+    BlockMarkRequest  request;
 };
 
 struct QueuedStyleUiRequest {
@@ -511,10 +635,12 @@ struct QueuedStyleUiRequest {
 std::mutex                             requestsMutex;
 std::vector<HelloRequest>              requests;
 std::vector<QueuedMarkRequest>         markRequests;
+std::vector<QueuedBlockMarkRequest>    blockMarkRequests;
 std::vector<QueuedStyleUiRequest>      styleUiRequests;
 std::map<core::ViewerIdentity, Session> sessions;
 Clock::time_point                      lastSweep;
 uint64_t                               lastSyncedRevision{};
+uint64_t                               lastSyncedBlockRevision{};
 Level const*                           serverLevel{};
 
 ll::event::ListenerPtr serverTick;
@@ -569,6 +695,17 @@ struct StyleUiOpenHandler final : PacketHandlerBase<StyleUiOpenHandler, StyleUiO
         });
         if (existing != styleUiRequests.end()) existing->request = msg;
         else styleUiRequests.push_back({from, msg.mSenderSubId, msg});
+    }
+};
+
+struct BlockMarkRequestHandler final : PacketHandlerBase<BlockMarkRequestHandler, BlockMarkRequest> {
+    void handlePacket(NetworkIdentifier const& from, NetEventCallback&, PacketSide, BlockMarkRequest const& msg) const {
+        std::lock_guard lock(requestsMutex);
+        if (blockMarkRequests.size() >= 256) return;
+        const auto pendingForPeer = std::ranges::count_if(blockMarkRequests, [&](auto const& queued) {
+            return queued.network == from && queued.subId == msg.mSenderSubId;
+        });
+        if (pendingForPeer < 32) blockMarkRequests.push_back({from, msg.mSenderSubId, msg});
     }
 };
 
@@ -740,17 +877,75 @@ void sendTimingDiff(
     session.sentExpiries = std::move(current);
 }
 
+void sendBlockUpdate(
+    Player const&                        player,
+    Session&                             session,
+    core::OutlineSettings const&         settings,
+    std::span<core::ResolvedBlockMark const> blocks,
+    int64_t                              nowEpochMs
+) {
+    std::map<core::BlockCoordKey, std::pair<uint32_t, int64_t>> current;
+    for (auto const& b : blocks) {
+        current.emplace(b.pos, std::pair{core::packRgb(b.color), b.expiresAtMs});
+    }
+
+    std::vector<core::BlockRuntimeChange> changes;
+    for (auto const& [pos, val] : current) {
+        auto it = session.sentBlocks.find(pos);
+        if (it == session.sentBlocks.end() || it->second != val) {
+            const uint64_t remMs = val.second > 0 ? static_cast<uint64_t>(std::max<int64_t>(1, val.second - nowEpochMs))
+                                                  : 0ull;
+            changes.push_back({pos, {val.first, remMs}});
+        }
+    }
+    for (auto const& [pos, ignored] : session.sentBlocks) {
+        (void)ignored;
+        if (!current.contains(pos)) {
+            changes.push_back({pos, {core::kEraseMarkSentinel, 0ull}});
+        }
+    }
+
+    const bool snapshot     = session.blockSequence == 0;
+    const bool flagsChanged = (settings.blockMerge != session.sentBlockMerge)
+                           || (settings.blockClearOnBreak != session.sentBlockClearOnBreak);
+    if (!snapshot && changes.empty() && !flagsChanged) return;
+
+    const uint32_t settingFlags = (settings.blockMerge ? core::kSyncBlockMergeFlag : 0u)
+                                | (settings.blockClearOnBreak ? core::kSyncBlockClearOnBreakFlag : 0u);
+    size_t start = 0;
+    do {
+        const auto  end = std::min(start + core::kSyncPacketRows, changes.size());
+        BlockUpdate msg;
+        msg.nonce    = session.peer.nonce;
+        msg.sequence = ++session.blockSequence;
+        msg.flags    = settingFlags;
+        if (snapshot && start == 0) msg.flags |= core::kSyncBeginSnapshot;
+        if (end == changes.size()) msg.flags |= core::kSyncEndBatch;
+        msg.changes.assign(
+            changes.begin() + static_cast<std::ptrdiff_t>(start),
+            changes.begin() + static_cast<std::ptrdiff_t>(end)
+        );
+        msg.sendTo(player);
+        start = end;
+    } while (start < changes.size());
+    session.sentBlocks            = std::move(current);
+    session.sentBlockMerge        = settings.blockMerge;
+    session.sentBlockClearOnBreak = settings.blockClearOnBreak;
+}
+
 void clearServer() {
     sessions.clear();
     {
         std::lock_guard lock(requestsMutex);
         requests.clear();
         markRequests.clear();
+        blockMarkRequests.clear();
         styleUiRequests.clear();
     }
-    lastSweep          = {};
-    lastSyncedRevision = 0;
-    serverLevel        = nullptr;
+    lastSweep               = {};
+    lastSyncedRevision      = 0;
+    lastSyncedBlockRevision = 0;
+    serverLevel             = nullptr;
 }
 
 void tickServer(Level& level) {
@@ -759,24 +954,32 @@ void tickServer(Level& level) {
         serverLevel = &level;
     }
 
-    const auto now             = Clock::now();
-    const auto currentRevision = host::worldRevision();
-    bool       hasPending      = false;
+    const auto now                  = Clock::now();
+    const auto currentRevision      = host::worldRevision();
+    const auto currentBlockRevision = host::blockWorldRevision();
+    bool       hasPending           = false;
     {
         std::lock_guard lock(requestsMutex);
-        hasPending = !requests.empty() || !markRequests.empty() || !styleUiRequests.empty();
+        hasPending = !requests.empty() || !markRequests.empty() || !blockMarkRequests.empty()
+                  || !styleUiRequests.empty();
     }
-    if (currentRevision == lastSyncedRevision && !hasPending && (now - lastSweep < 150ms)) return;
-    lastSweep          = now;
-    lastSyncedRevision = currentRevision;
+    if (currentRevision == lastSyncedRevision && currentBlockRevision == lastSyncedBlockRevision
+        && !hasPending && (now - lastSweep < 150ms)) {
+        return;
+    }
+    lastSweep               = now;
+    lastSyncedRevision      = currentRevision;
+    lastSyncedBlockRevision = currentBlockRevision;
 
-    std::vector<HelloRequest>         pending;
-    std::vector<QueuedMarkRequest>    mutations;
-    std::vector<QueuedStyleUiRequest> uiRequests;
+    std::vector<HelloRequest>           pending;
+    std::vector<QueuedMarkRequest>      mutations;
+    std::vector<QueuedBlockMarkRequest> blockMutations;
+    std::vector<QueuedStyleUiRequest>   uiRequests;
     {
         std::lock_guard lock(requestsMutex);
         pending.swap(requests);
         mutations.swap(markRequests);
+        blockMutations.swap(blockMarkRequests);
         uiRequests.swap(styleUiRequests);
     }
 
@@ -817,6 +1020,39 @@ void tickServer(Level& level) {
         reply.nonce  = queued.request.nonce;
         reply.id     = queued.request.id;
         reply.status = *status;
+        reply.sendTo(*sender);
+    }
+
+    for (auto const& queued : blockMutations) {
+        auto* sender = network->_getServerPlayer(queued.network, queued.subId);
+        if (!sender || &sender->getLevel() != &level) continue;
+        const auto viewer = host::playerKey(*sender);
+        const auto found  = sessions.find(core::viewerIdentity(viewer));
+        if (found == sessions.end()) continue;
+        auto&       session = found->second;
+        auto const& req     = queued.request;
+        if (session.peer.network != queued.network || session.peer.subId != queued.subId
+            || session.peer.nonce != req.nonce || req.id <= session.lastRequest) {
+            continue;
+        }
+        session.lastRequest = req.id;
+        uint32_t status{};
+        if (sender->getCommandPermissionLevel() < CommandPermissionLevel::GameDirectors) {
+            status = GLOW_DENIED;
+        } else if (!level.getPlayer(mce::UUID{req.viewer.first, req.viewer.second})) {
+            status = GLOW_NOT_FOUND;
+        } else {
+            const GlowBlockPosV1 apiPos = core::toApiBlockPos(req.pos);
+            if (req.rgb == core::kEraseMarkSentinel) {
+                status = host::clearBlockMark(req.viewer, apiPos);
+            } else {
+                status = host::setBlockMark(req.viewer, apiPos, core::unpackRgb(req.rgb), req.durationMs);
+            }
+        }
+        MarkReply reply;
+        reply.nonce  = req.nonce;
+        reply.id     = req.id;
+        reply.status = status;
         reply.sendTo(*sender);
     }
 
@@ -865,8 +1101,9 @@ void tickServer(Level& level) {
             it = sessions.erase(it);
             continue;
         }
+        const auto settings = host::outlineSettings();
         if (auto const rows = host::loadMarks(level, viewer)) {
-            core::RuntimeWorldView     current{host::outlineSettings(), {}};
+            core::RuntimeWorldView     current{settings, {}};
             std::map<int64_t, int64_t> currentExpiries;
             for (auto const& mark : host::resolveEffectiveMarks(level, viewer, *rows, player)) {
                 current.marks.emplace(
@@ -880,9 +1117,12 @@ void tickServer(Level& level) {
             sendMarkView(*player, session, *rows);
             sendMarkTimingDiff(*player, session, *rows, nowEpoch);
         }
+        const auto blockMarks = host::resolveBlockMarks(level, viewer, player);
+        sendBlockUpdate(*player, session, settings, blockMarks, nowEpoch);
         ++it;
     }
-    lastSyncedRevision = host::worldRevision();
+    lastSyncedRevision      = host::worldRevision();
+    lastSyncedBlockRevision = host::blockWorldRevision();
 }
 
 #ifdef GLOW_CLIENT
@@ -892,13 +1132,18 @@ Level const*                                  clientLevel{};
 uint64_t                                      clientNonce{};
 uint64_t                                      clientSequence{};
 constexpr auto                                snapshotTimeout = 5s;
-constexpr auto                                noDeadline      = Clock::time_point::max();
-Clock::time_point                             bindingDeadline = noDeadline;
-Clock::time_point                             markDeadline    = noDeadline;
-std::optional<core::RuntimeWorldView>         committedView;
-std::optional<core::RuntimeWorldView>         incoming;
-std::shared_ptr<core::RuntimeWorldView const> currentView;
-ll::event::ListenerPtr                        clientExit;
+constexpr auto                                     noDeadline      = Clock::time_point::max();
+Clock::time_point                                  bindingDeadline = noDeadline;
+Clock::time_point                                  markDeadline    = noDeadline;
+Clock::time_point                                  blockDeadline   = noDeadline;
+std::optional<core::RuntimeWorldView>              committedView;
+std::optional<core::RuntimeWorldView>              incoming;
+std::shared_ptr<core::RuntimeWorldView const>      currentView;
+uint64_t                                           blockSequence{};
+std::optional<core::BlockWorldView>                committedBlockView;
+std::optional<core::BlockWorldView>                incomingBlockView;
+std::shared_ptr<core::BlockWorldView const>        currentBlockView;
+ll::event::ListenerPtr                             clientExit;
 
 GlowPlayerKeyV1                                   clientViewer{};
 bool                                              remoteSupported{};
@@ -907,16 +1152,18 @@ std::optional<core::PersistentMarks>              markView;
 std::optional<core::PersistentMarks>              incomingMarks;
 std::map<int64_t, Clock::time_point>              clientActorDeadlines;
 std::map<core::TargetIdentity, Clock::time_point> clientTargetDeadlines;
+std::map<core::BlockCoordKey, Clock::time_point>  clientBlockDeadlines;
 bool                                              pendingStyleUiRequest{};
 bool                                              pendingStyleUiFromChat{};
 core::ClientStyleConfig                           pendingStyleUiCfg{};
 
 struct PendingRequest {
-    std::optional<MarkRequest>    packet;
-    std::optional<MarkRequestTtl> ttlPacket;
-    Clock::time_point             expires;
-    uint32_t                      status{GLOW_QUEUED};
-    bool                          sent{};
+    std::optional<MarkRequest>      packet;
+    std::optional<MarkRequestTtl>   ttlPacket;
+    std::optional<BlockMarkRequest> blockPacket;
+    Clock::time_point               expires;
+    uint32_t                        status{GLOW_QUEUED};
+    bool                            sent{};
 };
 std::map<uint64_t, PendingRequest> remoteRequests;
 uint64_t                           lastRequestId{};
@@ -973,17 +1220,23 @@ void restartClientSync() {
     resetMarkSync();
     clientNonce     = 0;
     clientSequence  = 0;
+    blockSequence   = 0;
     bindingDeadline = noDeadline;
     markDeadline    = noDeadline;
+    blockDeadline   = noDeadline;
     committedView.reset();
     incoming.reset();
     currentView.reset();
+    committedBlockView.reset();
+    incomingBlockView.reset();
+    currentBlockView.reset();
     clientActorDeadlines.clear();
+    clientBlockDeadlines.clear();
     pendingStyleUiRequest = false;
 }
 
 bool shouldSendHello(Clock::time_point now) {
-    if (now >= bindingDeadline || now >= markDeadline) restartClientSync();
+    if (now >= bindingDeadline || now >= markDeadline || now >= blockDeadline) restartClientSync();
     if (clientNonce) return false;
 
     std::random_device random;
@@ -1124,6 +1377,54 @@ struct MarkViewHandler final : PacketHandlerBase<MarkViewHandler, MarkView> {
     }
 };
 
+struct BlockUpdateHandler final : PacketHandlerBase<BlockUpdateHandler, BlockUpdate> {
+    void handlePacket(NetworkIdentifier const&, NetEventCallback&, PacketSide, BlockUpdate const& msg) const {
+        std::lock_guard lock(clientMutex);
+        const auto      now    = Clock::now();
+        const auto      result = core::applyOrderedBatch(
+            clientNonce,
+            msg.nonce,
+            msg.sequence,
+            msg.flags & (core::kSyncBeginSnapshot | core::kSyncEndBatch),
+            blockSequence,
+            committedBlockView,
+            incomingBlockView,
+            [&](core::BlockWorldView& dst) {
+                dst.blockMerge        = bool(msg.flags & core::kSyncBlockMergeFlag);
+                dst.blockClearOnBreak = bool(msg.flags & core::kSyncBlockClearOnBreakFlag);
+                if (msg.flags & core::kSyncBeginSnapshot) clientBlockDeadlines.clear();
+                for (auto const& change : msg.changes) {
+                    if (change.binding.rgb == core::kEraseMarkSentinel) {
+                        dst.blocks.erase(change.pos);
+                        clientBlockDeadlines.erase(change.pos);
+                    } else {
+                        dst.blocks.insert_or_assign(change.pos, change.binding);
+                        if (change.binding.remainingMs > 0) {
+                            clientBlockDeadlines.insert_or_assign(
+                                change.pos,
+                                now + std::chrono::milliseconds{change.binding.remainingMs}
+                            );
+                        } else {
+                            clientBlockDeadlines.erase(change.pos);
+                        }
+                    }
+                }
+            }
+        );
+        if (result == core::SyncBatchStatus::Ignored) return;
+        if (result == core::SyncBatchStatus::GapDetected) {
+            restartClientSync();
+            return;
+        }
+        if (result == core::SyncBatchStatus::Committed) {
+            blockDeadline    = noDeadline;
+            currentBlockView = std::make_shared<core::BlockWorldView const>(*committedBlockView);
+        } else {
+            blockDeadline = now + snapshotTimeout;
+        }
+    }
+};
+
 #endif
 
 } // namespace
@@ -1139,6 +1440,8 @@ void enable() {
     (void)MarkTimingView::sRegistered;
     (void)StyleUiOpen::sRegistered;
     (void)StyleUiApply::sRegistered;
+    (void)BlockUpdate::sRegistered;
+    (void)BlockMarkRequest::sRegistered;
     auto& events = ll::event::EventBus::getInstance();
 #ifdef GLOW_CLIENT
     clientExit = events.emplaceListener<ll::event::ClientExitLevelEvent>([](auto&) {
@@ -1167,6 +1470,7 @@ std::shared_ptr<core::RuntimeWorldView const> updateClient(Level const& level, P
     std::optional<Hello>                          request;
     std::vector<MarkRequest>                      mutations;
     std::vector<MarkRequestTtl>                   ttlMutations;
+    std::vector<BlockMarkRequest>                 blockMutations;
     std::optional<StyleUiOpen>                    uiOpen;
     std::shared_ptr<core::RuntimeWorldView const> view;
     const auto                                    viewer = host::playerKey(player);
@@ -1199,6 +1503,9 @@ std::shared_ptr<core::RuntimeWorldView const> updateClient(Level const& level, P
                 } else if (pending.ttlPacket) {
                     pending.ttlPacket->mSenderSubId = subId;
                     ttlMutations.push_back(*pending.ttlPacket);
+                } else if (pending.blockPacket) {
+                    pending.blockPacket->mSenderSubId = subId;
+                    blockMutations.push_back(*pending.blockPacket);
                 }
             }
         }
@@ -1215,6 +1522,7 @@ std::shared_ptr<core::RuntimeWorldView const> updateClient(Level const& level, P
     if (request) request->sendToServer();
     for (auto const& mutation : mutations) mutation.sendToServer();
     for (auto const& mutation : ttlMutations) mutation.sendToServer();
+    for (auto const& mutation : blockMutations) mutation.sendToServer();
     if (uiOpen) uiOpen->sendToServer();
     return view;
 }
@@ -1222,6 +1530,16 @@ std::shared_ptr<core::RuntimeWorldView const> updateClient(Level const& level, P
 std::map<int64_t, Clock::time_point> currentClientDeadlines() {
     std::lock_guard lock(clientMutex);
     return clientActorDeadlines;
+}
+
+std::shared_ptr<core::BlockWorldView const> updateClientBlocks(Level const& level, Player const&) {
+    std::lock_guard lock(clientMutex);
+    return clientLevel == &level ? currentBlockView : nullptr;
+}
+
+std::map<core::BlockCoordKey, Clock::time_point> currentClientBlockDeadlines() {
+    std::lock_guard lock(clientMutex);
+    return clientBlockDeadlines;
 }
 
 bool requestStyleUiOpen(core::ClientStyleConfig const& cfg, bool fromChat) {
@@ -1385,6 +1703,82 @@ uint32_t pollRemoteResult(uint64_t id, uint32_t* status) {
     remoteRequests.erase(found);
     return GLOW_OK;
 #else
+    return GLOW_NO_WORLD;
+#endif
+}
+
+uint32_t readRemoteBlockMarkInfo(GlowPlayerKeyV1 viewer, GlowBlockPosV1 pos, GlowMarkInfoV1* output) {
+#ifdef GLOW_CLIENT
+    std::lock_guard lock(clientMutex);
+    if (!output || !core::isValidPlayerKey(viewer) || !core::isValidBlockPos(pos)) return GLOW_INVALID_ARGUMENT;
+    if (!clientLevel) return GLOW_NO_WORLD;
+    if (viewer.first != clientViewer.first || viewer.second != clientViewer.second) return GLOW_DENIED;
+    if (!remoteSupported) return GLOW_UNSUPPORTED;
+    if (!committedBlockView) return GLOW_SYNC_PENDING;
+    const auto coord = core::toBlockCoordKey(pos);
+    const auto mark  = committedBlockView->blocks.find(coord);
+    if (mark == committedBlockView->blocks.end()) return GLOW_NOT_FOUND;
+    uint64_t remainingMs = 0;
+    if (const auto dIt = clientBlockDeadlines.find(coord); dIt != clientBlockDeadlines.end()) {
+        const auto now = Clock::now();
+        if (now >= dIt->second) return GLOW_NOT_FOUND;
+        remainingMs =
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(dIt->second - now).count());
+    }
+    std::memset(output, 0, sizeof(*output));
+    output->color        = core::unpackRgb(mark->second.rgb);
+    output->remaining_ms = remainingMs;
+    return GLOW_OK;
+#else
+    (void)viewer;
+    (void)pos;
+    (void)output;
+    return GLOW_NO_WORLD;
+#endif
+}
+
+uint32_t requestRemoteBlockMark(
+    GlowPlayerKeyV1          viewer,
+    GlowBlockPosV1           pos,
+    std::optional<GlowRgbV1> color,
+    uint64_t                 durationMs,
+    uint64_t*                outRequestId
+) {
+    if (!outRequestId || !core::isValidPlayerKey(viewer) || !core::isValidBlockPos(pos)
+        || (!color ? durationMs != 0 : durationMs > core::kMaxMarkDurationMs)) {
+        return GLOW_INVALID_ARGUMENT;
+    }
+    if (host::hasWorld()) return GLOW_UNSUPPORTED;
+#ifdef GLOW_CLIENT
+    std::lock_guard lock(clientMutex);
+    if (!clientLevel) return GLOW_NO_WORLD;
+    if (!remoteSupported || !BlockMarkRequest::canSendToServer()) return GLOW_UNSUPPORTED;
+    if (!markView) return GLOW_SYNC_PENDING;
+    const auto now = Clock::now();
+    expireRequests(now);
+    if (remoteRequests.size() >= 128
+        || std::ranges::count_if(remoteRequests, [](auto const& pair) {
+               return pair.second.status == GLOW_QUEUED;
+           }) >= 32) {
+        return GLOW_BUSY;
+    }
+
+    BlockMarkRequest packet;
+    packet.nonce      = clientNonce;
+    packet.id         = ++lastRequestId;
+    packet.viewer     = viewer;
+    packet.pos        = core::toBlockCoordKey(pos);
+    packet.rgb        = color ? core::packRgb(*color) : core::kEraseMarkSentinel;
+    packet.durationMs = durationMs;
+    PendingRequest pending;
+    pending.blockPacket = packet;
+    pending.expires     = now + 10s;
+    remoteRequests.emplace(packet.id, std::move(pending));
+    *outRequestId = packet.id;
+    return GLOW_QUEUED;
+#else
+    (void)color;
+    (void)durationMs;
     return GLOW_NO_WORLD;
 #endif
 }

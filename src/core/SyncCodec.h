@@ -9,11 +9,13 @@
 
 namespace glow::core {
 
-inline constexpr uint32_t kSyncPacketRows    = 128;
-inline constexpr uint32_t kSyncBeginSnapshot = 1u << 0;
-inline constexpr uint32_t kSyncEndBatch      = 1u << 1;
-inline constexpr uint32_t kSyncDarkEdgeFlag  = 1u << 2;
-inline constexpr uint32_t kSyncHaloFlag      = 1u << 3;
+inline constexpr uint32_t kSyncPacketRows           = 128;
+inline constexpr uint32_t kSyncBeginSnapshot        = 1u << 0;
+inline constexpr uint32_t kSyncEndBatch             = 1u << 1;
+inline constexpr uint32_t kSyncDarkEdgeFlag         = 1u << 2;
+inline constexpr uint32_t kSyncHaloFlag             = 1u << 3;
+inline constexpr uint32_t kSyncBlockMergeFlag       = 1u << 2;
+inline constexpr uint32_t kSyncBlockClearOnBreakFlag = 1u << 3;
 
 struct RuntimeBinding {
     uint64_t runtimeId{};
@@ -25,6 +27,24 @@ struct RuntimeBinding {
 struct RuntimeWorldView {
     OutlineSettings                settings{};
     std::map<int64_t, RuntimeBinding> marks;
+};
+
+struct BlockRuntimeBinding {
+    uint32_t rgb{};
+    uint64_t remainingMs{};
+
+    bool operator==(BlockRuntimeBinding const&) const = default;
+};
+
+struct BlockRuntimeChange {
+    BlockCoordKey       pos{};
+    BlockRuntimeBinding binding{};
+};
+
+struct BlockWorldView {
+    bool                                         blockMerge{true};
+    bool                                         blockClearOnBreak{true};
+    std::map<BlockCoordKey, BlockRuntimeBinding> blocks;
 };
 
 struct RuntimeChange {

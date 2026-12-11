@@ -198,8 +198,76 @@ bool initPass(TestDevice& td, GlowMaskPass& pass, UINT w, UINT h, bool reverseDe
         {buildEntityTiles, sizeof(buildEntityTiles)},
         {queueOutlineTiles, sizeof(queueOutlineTiles)},
         {outlineTileVertex, sizeof(outlineTileVertex)},
-        outlines
+        outlines,
+        DXGI_FORMAT_UNKNOWN,
+        {blockMaskVertex, sizeof(blockMaskVertex)},
+        {solidMeshCoveragePixel, sizeof(solidMeshCoveragePixel)}
     ));
+}
+
+std::array<float, 16> makeOrthoViewProj(
+    float x0,
+    float y0,
+    float x1,
+    float y1,
+    float zNear,
+    float zFar,
+    bool  reverseDepth
+) noexcept {
+    const float sx = 2.0f / (x1 - x0);
+    const float tx = -(x1 + x0) / (x1 - x0);
+    const float sy = 2.0f / (y1 - y0);
+    const float ty = -(y1 + y0) / (y1 - y0);
+    const float sz = reverseDepth ? (-1.0f / (zFar - zNear)) : (1.0f / (zFar - zNear));
+    const float tz = reverseDepth ? (zFar / (zFar - zNear)) : (-zNear / (zFar - zNear));
+    return {
+        sx,   0.0f, 0.0f, 0.0f,
+        0.0f, sy,   0.0f, 0.0f,
+        0.0f, 0.0f, sz,   0.0f,
+        tx,   ty,   tz,   1.0f
+    };
+}
+
+void appendBoxMesh(
+    float                               minX,
+    float                               minY,
+    float                               minZ,
+    float                               maxX,
+    float                               maxY,
+    float                               maxZ,
+    std::vector<glow::core::BlockVertex>& verts,
+    std::vector<uint32_t>&              indices
+) {
+    auto emitQuad = [&](glow::core::BlockVertex a,
+                        glow::core::BlockVertex b,
+                        glow::core::BlockVertex c,
+                        glow::core::BlockVertex d) {
+        const uint32_t base = static_cast<uint32_t>(verts.size());
+        verts.push_back(a);
+        verts.push_back(b);
+        verts.push_back(c);
+        verts.push_back(d);
+        indices.push_back(base + 0u);
+        indices.push_back(base + 1u);
+        indices.push_back(base + 2u);
+        indices.push_back(base + 0u);
+        indices.push_back(base + 2u);
+        indices.push_back(base + 3u);
+    };
+    const glow::core::BlockVertex v000{minX, minY, minZ};
+    const glow::core::BlockVertex v100{maxX, minY, minZ};
+    const glow::core::BlockVertex v010{minX, maxY, minZ};
+    const glow::core::BlockVertex v110{maxX, maxY, minZ};
+    const glow::core::BlockVertex v001{minX, minY, maxZ};
+    const glow::core::BlockVertex v101{maxX, minY, maxZ};
+    const glow::core::BlockVertex v011{minX, maxY, maxZ};
+    const glow::core::BlockVertex v111{maxX, maxY, maxZ};
+    emitQuad(v000, v001, v011, v010);
+    emitQuad(v101, v100, v110, v111);
+    emitQuad(v000, v100, v101, v001);
+    emitQuad(v011, v111, v110, v010);
+    emitQuad(v100, v000, v010, v110);
+    emitQuad(v001, v101, v111, v011);
 }
 
 void runCorrectnessSuite(TestDevice& td, char const* label) {
@@ -266,9 +334,19 @@ void runCorrectnessSuite(TestDevice& td, char const* label) {
     const auto sceneRtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
     td.device->CreateRenderTargetView(sceneRt.Get(), nullptr, sceneRtv);
 
-    auto renderAndRead = [&](GlowMaskPass& pass, std::vector<DrawQuad> const& quads, std::array<UINT, 256> const& palette,
-                             bool revDepth, bool darkEdge, bool halo, std::array<float, 2> widthProj,
-                             float widthScale = 1.0f, float haloIntensity = 1.0f) {
+    auto renderMixedAndRead = [&](GlowMaskPass&                                  pass,
+                                  std::vector<DrawQuad> const&                   quads,
+                                  std::array<float, 16> const&                   viewProj,
+                                  std::vector<glow::core::BlockVertex> const&    blockVerts,
+                                  std::vector<uint32_t> const&                   blockIndices,
+                                  std::vector<GlowMaskPass::BlockMaskDraw> const& blockDraws,
+                                  std::array<UINT, 256> const&                   palette,
+                                  bool                                           revDepth,
+                                  bool                                           darkEdge,
+                                  bool                                           halo,
+                                  std::array<float, 2>                           widthProj,
+                                  float                                          widthScale = 1.0f,
+                                  float                                          haloIntensity = 1.0f) {
         td.alloc->Reset();
         td.list->Reset(td.alloc.Get(), nullptr);
 
@@ -286,17 +364,22 @@ void runCorrectnessSuite(TestDevice& td, char const* label) {
         transition(*td.list.Get(), *sceneRt.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
         pass.begin(*td.list.Get(), revDepth);
-        const auto maskRtv = pass.coverageRtv();
-        const auto maskDsv = pass.depthDsv();
-        const D3D12_VIEWPORT vp{0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1};
-        const D3D12_RECT     sc{0, 0, static_cast<LONG>(W), static_cast<LONG>(H)};
-        td.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        td.list->RSSetViewports(1, &vp);
-        td.list->RSSetScissorRects(1, &sc);
-        td.list->OMSetRenderTargets(1, &maskRtv, FALSE, &maskDsv);
-        td.list->SetPipelineState(revDepth ? td.drawPsoRev.Get() : td.drawPsoFwd.Get());
-        td.list->SetGraphicsRootSignature(td.drawRoot.Get());
-        for (auto const& q : quads) recordQuad(*td.list.Get(), W, H, q);
+        if (!quads.empty()) {
+            const auto maskRtv = pass.coverageRtv();
+            const auto maskDsv = pass.depthDsv();
+            const D3D12_VIEWPORT vp{0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1};
+            const D3D12_RECT     sc{0, 0, static_cast<LONG>(W), static_cast<LONG>(H)};
+            td.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            td.list->RSSetViewports(1, &vp);
+            td.list->RSSetScissorRects(1, &sc);
+            td.list->OMSetRenderTargets(1, &maskRtv, FALSE, &maskDsv);
+            td.list->SetPipelineState(revDepth ? td.drawPsoRev.Get() : td.drawPsoFwd.Get());
+            td.list->SetGraphicsRootSignature(td.drawRoot.Get());
+            for (auto const& q : quads) recordQuad(*td.list.Get(), W, H, q);
+        }
+        if (!blockDraws.empty()) {
+            CHECK(pass.drawBlockGroups(*td.list.Get(), *td.device.Get(), viewProj, blockVerts, blockIndices, blockDraws));
+        }
 
         pass.composite(*td.list.Get(), sceneRtv, palette, revDepth, darkEdge, halo, widthProj, widthScale, haloIntensity);
 
@@ -326,6 +409,26 @@ void runCorrectnessSuite(TestDevice& td, char const* label) {
         D3D12_RANGE nw{0, 0};
         readback->Unmap(0, &nw);
         return out;
+    };
+
+    auto renderAndRead = [&](GlowMaskPass& pass, std::vector<DrawQuad> const& quads, std::array<UINT, 256> const& palette,
+                             bool revDepth, bool darkEdge, bool halo, std::array<float, 2> widthProj,
+                             float widthScale = 1.0f, float haloIntensity = 1.0f) {
+        return renderMixedAndRead(
+            pass,
+            quads,
+            {},
+            {},
+            {},
+            {},
+            palette,
+            revDepth,
+            darkEdge,
+            halo,
+            widthProj,
+            widthScale,
+            haloIntensity
+        );
     };
 
     auto pixelRgb = [](uint32_t rgba) -> std::array<int, 3> {
@@ -464,6 +567,126 @@ void runCorrectnessSuite(TestDevice& td, char const* label) {
         // At x=139 (1px out from left edge y=180): full opacity > faded pulse > unoutlined wall
         CHECK(channelSum(imgFullLine[180 * W + 139]) > channelSum(imgPulseLine[180 * W + 139]));
         CHECK(channelSum(imgPulseLine[180 * W + 139]) > channelSum(wallPixels[180 * W + 139]));
+    }
+
+    // 5. Block mask vertex shader pipeline: unit cube, L-stair, merge on vs off, entity-block depth, alpha pulse
+    {
+        const auto vpOrtho = makeOrthoViewProj(0.0f, static_cast<float>(H), static_cast<float>(W), 0.0f, 0.0f, 1.0f, false);
+        auto       channelSum = [&](uint32_t rgba) {
+            auto [r, g, b] = pixelRgb(rgba);
+            return r + g + b;
+        };
+
+        // 5a. Unit cube silhouette (no interior fill, clean outer edge)
+        {
+            std::vector<glow::core::BlockVertex>      verts;
+            std::vector<uint32_t>                     indices;
+            std::vector<GlowMaskPass::BlockMaskDraw>  draws;
+            appendBoxMesh(60.0f, 60.0f, 0.5f, 120.0f, 120.0f, 0.6f, verts, indices);
+            draws.push_back({2u, 0u, static_cast<UINT>(indices.size())});
+
+            auto img = renderMixedAndRead(
+                passFwd, {}, vpOrtho, verts, indices, draws, palette, false, false, false, {1.5f, 0.0f}
+            );
+            CHECK(isCyanish(img[90 * W + 59]));
+            CHECK(img[90 * W + 90] == wallPixels[90 * W + 90]);
+        }
+
+        // 5b. Multi-box L-shaped stair in one group (outer L + inner notch, zero horizontal interior seam)
+        {
+            std::vector<glow::core::BlockVertex>      verts;
+            std::vector<uint32_t>                     indices;
+            std::vector<GlowMaskPass::BlockMaskDraw>  draws;
+            appendBoxMesh(40.0f, 90.0f, 0.5f, 120.0f, 130.0f, 0.6f, verts, indices);
+            appendBoxMesh(40.0f, 50.0f, 0.5f, 80.0f, 90.0f, 0.6f, verts, indices);
+            draws.push_back({1u, 0u, static_cast<UINT>(indices.size())});
+
+            auto img = renderMixedAndRead(
+                passFwd, {}, vpOrtho, verts, indices, draws, palette, false, false, false, {1.5f, 0.0f}
+            );
+            CHECK(isYellowish(img[49 * W + 60])); // top edge of upper step
+            CHECK(isYellowish(img[110 * W + 39])); // left edge of stair
+            CHECK(isYellowish(img[89 * W + 81])); // inner L notch corner
+            CHECK(img[90 * W + 60] == wallPixels[90 * W + 60]);
+            CHECK(img[89 * W + 60] == wallPixels[89 * W + 60]);
+        }
+
+        // 5c. Adjacent cubes merge on (shared stencil) vs merge off (separate stencils)
+        {
+            std::vector<glow::core::BlockVertex> verts;
+            std::vector<uint32_t>                indices;
+            appendBoxMesh(40.0f, 150.0f, 0.5f, 80.0f, 200.0f, 0.6f, verts, indices);
+            const UINT countA = static_cast<UINT>(indices.size());
+            appendBoxMesh(80.0f, 150.0f, 0.5f, 120.0f, 200.0f, 0.6f, verts, indices);
+            const UINT countB = static_cast<UINT>(indices.size()) - countA;
+
+            std::vector<GlowMaskPass::BlockMaskDraw> mergedDraws{
+                {2u, 0u, static_cast<UINT>(indices.size())}
+            };
+            auto imgMerged = renderMixedAndRead(
+                passFwd, {}, vpOrtho, verts, indices, mergedDraws, palette, false, false, false, {1.5f, 0.0f}
+            );
+            CHECK(imgMerged[175 * W + 79] == wallPixels[175 * W + 79]);
+            CHECK(imgMerged[175 * W + 80] == wallPixels[175 * W + 80]);
+
+            std::array<UINT, 256> sameColorPalette = palette;
+            sameColorPalette[2] = palette[1]; // distinct owner 3, same cyan RGB
+            std::vector<GlowMaskPass::BlockMaskDraw> splitDraws{
+                {2u, 0u, countA},
+                {3u, countA, countB}
+            };
+            auto imgSplit = renderMixedAndRead(
+                passFwd, {}, vpOrtho, verts, indices, splitDraws, sameColorPalette, false, false, false, {1.5f, 0.0f}
+            );
+            CHECK(isCyanish(imgSplit[175 * W + 79]) || isCyanish(imgSplit[175 * W + 80]));
+        }
+
+        // 5d. Entity vs block mixed depth ordering (flip entity depth vs block depth)
+        {
+            std::vector<glow::core::BlockVertex> vertsClose;
+            std::vector<uint32_t>                idxClose;
+            appendBoxMesh(70.0f, 70.0f, 0.3f, 130.0f, 130.0f, 0.4f, vertsClose, idxClose);
+            std::vector<GlowMaskPass::BlockMaskDraw> drawsClose{{2u, 0u, static_cast<UINT>(idxClose.size())}};
+            std::vector<DrawQuad> entityFar{{40, 40, 110, 110, 0.6f, 1}};
+            auto imgBlockFront = renderMixedAndRead(
+                passFwd, entityFar, vpOrtho, vertsClose, idxClose, drawsClose, palette, false, true, true, {1.5f, 0.0f}
+            );
+            CHECK(isCyanish(imgBlockFront[95 * W + 69]));
+            CHECK(imgBlockFront[90 * W + 110] == wallPixels[90 * W + 110]);
+
+            std::vector<glow::core::BlockVertex> vertsFar;
+            std::vector<uint32_t>                idxFar;
+            appendBoxMesh(70.0f, 70.0f, 0.6f, 130.0f, 130.0f, 0.7f, vertsFar, idxFar);
+            std::vector<GlowMaskPass::BlockMaskDraw> drawsFar{{2u, 0u, static_cast<UINT>(idxFar.size())}};
+            std::vector<DrawQuad> entityClose{{40, 40, 110, 110, 0.3f, 1}};
+            auto imgEntityFront = renderMixedAndRead(
+                passFwd, entityClose, vpOrtho, vertsFar, idxFar, drawsFar, palette, false, true, true, {1.5f, 0.0f}
+            );
+            CHECK(imgEntityFront[95 * W + 69] == wallPixels[95 * W + 69]);
+            CHECK(isYellowish(imgEntityFront[90 * W + 110]));
+        }
+
+        // 5e. Timed block alpha attenuation
+        {
+            std::vector<glow::core::BlockVertex>      verts;
+            std::vector<uint32_t>                     indices;
+            std::vector<GlowMaskPass::BlockMaskDraw>  draws;
+            appendBoxMesh(60.0f, 60.0f, 0.5f, 120.0f, 120.0f, 0.6f, verts, indices);
+            draws.push_back({2u, 0u, static_cast<UINT>(indices.size())});
+
+            std::array<UINT, 256> fullPal{};
+            std::array<UINT, 256> fadePal{};
+            fullPal[1] = glow::core::packPaletteEntry(0, 255, 255, 1.0f);
+            fadePal[1] = glow::core::packPaletteEntry(0, 255, 255, 0.45f);
+            auto imgFull = renderMixedAndRead(
+                passFwd, {}, vpOrtho, verts, indices, draws, fullPal, false, false, false, {2.0f, 0.0f}
+            );
+            auto imgFade = renderMixedAndRead(
+                passFwd, {}, vpOrtho, verts, indices, draws, fadePal, false, false, false, {2.0f, 0.0f}
+            );
+            CHECK(channelSum(imgFull[90 * W + 59]) > channelSum(imgFade[90 * W + 59]));
+            CHECK(channelSum(imgFade[90 * W + 59]) > channelSum(wallPixels[90 * W + 59]));
+        }
     }
 }
 

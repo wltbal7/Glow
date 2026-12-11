@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/BlockOutline.h"
 #include "core/MarkTypes.h"
 
 #include <array>
@@ -128,12 +129,33 @@ struct SelectedActorMatrices {
     std::vector<ModelMatrix> const* models{};
 };
 
+struct BlockOutlineMark {
+    core::BlockCoordKey                                 pos{};
+    uint32_t                                            rgb{};
+    std::optional<std::chrono::steady_clock::time_point> localExpiresAt;
+
+    bool operator==(BlockOutlineMark const&) const = default;
+};
+
+struct BlockFrameSubmission {
+    uint64_t                          frameId{};
+    std::array<float, 16>             viewRel{};
+    std::array<float, 16>             proj{};
+    float                             zNear{0.025f};
+    float                             zFar{256.0f};
+    core::OutlineSettings             settings{};
+    std::vector<core::BlockVertex>    vertices;
+    std::vector<uint32_t>             indices;
+    std::vector<core::BlockDrawGroup> groups;
+};
+
 // Lifecycle (ClientRuntime -> GlowObserverBridge -> GlowDrawCapture -> GlowD3D12Hooks/Renderer)
 bool enableOutlineRendering();
 void disableOutlineRendering();
 
 // GlowObserverBridge <-> GlowDrawCapture
 void publishMarks(std::vector<OutlineMark> ids, core::OutlineSettings settings = {});
+void publishBlockMarks(std::vector<BlockOutlineMark> marks, core::OutlineSettings settings = {});
 bool selectCloudOutline(int64_t id, uint64_t runtimeId, float x, float y, float z);
 
 // GlowDrawCapture <-> GlowD3D12Hooks / GlowMaskRenderer
@@ -155,6 +177,7 @@ void  commitFrameSelection(
      core::OutlineSettings                 settings,
      std::span<SelectedActorMatrices const> frameModels
  );
+void commitBlockFrame(std::shared_ptr<BlockFrameSubmission const> frame);
 
 // Diagnostic logging helper implemented in GlowDrawCapture
 void logRender(std::string_view message);

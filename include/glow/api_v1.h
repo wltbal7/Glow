@@ -63,6 +63,33 @@ typedef struct GlowAutoRuleV1 {
     uint8_t         reserved;
 } GlowAutoRuleV1;
 
+/**
+ * World-scoped block coordinate.
+ * dimension: 0 = overworld, 1 = nether, 2 = the_end.
+ */
+typedef struct GlowBlockPosV1 {
+    int32_t dimension;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+} GlowBlockPosV1;
+
+typedef struct GlowBlockAutoRuleV1 {
+    /* Must be set to sizeof(GlowBlockAutoRuleV1). */
+    uint32_t        size;
+    uint32_t        reserved;
+    /* Observer player UUID, or {0, 0} for a wildcard rule applying to all observers. */
+    GlowPlayerKeyV1 viewer;
+    /* Block type identifier (e.g. "minecraft:chest" or "diamond_ore"). */
+    char const*     block_type;
+    /* Maximum scan distance in blocks in (0, 48]; 0 uses the default 16-block radius on set,
+     * or matches all radii for block_type on clear_block_auto_rule. */
+    float           max_distance;
+    /* Color used for set_block_auto_rule; ignored by clear_block_auto_rule. */
+    GlowRgbV1       color;
+    uint8_t         reserved_pad;
+} GlowBlockAutoRuleV1;
+
 enum {
     GLOW_TARGET_ACTOR  = 1,
     GLOW_TARGET_PLAYER = 2
@@ -176,6 +203,48 @@ typedef struct GlowApiV1 {
 
     /* Removes a matching authoritative auto-glow rule. Authoritative host only. */
     uint32_t (*clear_auto_rule)(GlowAutoRuleV1 const* rule);
+
+    /* --- Block outline extensions (guard with GLOW_API_V1_HAS_FIELD) --- */
+
+    /* Sets an explicit block outline mark with optional TTL in milliseconds (0 = permanent). Authority only. */
+    uint32_t (*set_block_mark)(
+        GlowPlayerKeyV1 viewer,
+        GlowBlockPosV1  pos,
+        GlowRgbV1       color,
+        uint64_t        duration_ms
+    );
+
+    /* Clears an explicit block outline mark for (viewer, pos). Authoritative host only. */
+    uint32_t (*clear_block_mark)(GlowPlayerKeyV1 viewer, GlowBlockPosV1 pos);
+
+    /* Queries current resolved block outline mark color and remaining TTL (0 = permanent). */
+    uint32_t (*get_block_mark_info)(
+        GlowPlayerKeyV1 viewer,
+        GlowBlockPosV1  pos,
+        GlowMarkInfoV1* out_info
+    );
+
+    /* Requests setting a block outline mark from a connected remote client (GameDirectors). */
+    uint32_t (*request_set_block_mark)(
+        GlowPlayerKeyV1 viewer,
+        GlowBlockPosV1  pos,
+        GlowRgbV1       color,
+        uint64_t        duration_ms,
+        uint64_t*       out_request_id
+    );
+
+    /* Requests clearing a block outline mark from a connected remote client (GameDirectors). */
+    uint32_t (*request_clear_block_mark)(
+        GlowPlayerKeyV1 viewer,
+        GlowBlockPosV1  pos,
+        uint64_t*       out_request_id
+    );
+
+    /* Adds or updates an authoritative block auto-glow rule (block_type + range). Authoritative host only. */
+    uint32_t (*set_block_auto_rule)(GlowBlockAutoRuleV1 const* rule);
+
+    /* Removes matching authoritative block auto-glow rule(s). Authoritative host only. */
+    uint32_t (*clear_block_auto_rule)(GlowBlockAutoRuleV1 const* rule);
 } GlowApiV1;
 
 #if defined(_WIN32) && defined(GLOW_EXPORT_API)
