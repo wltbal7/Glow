@@ -38,7 +38,7 @@ All notable changes to Glow are documented in this file.
 - **Documentation, Branding & Automation**:
   - Added [`docs/c-api.md`](docs/c-api.md) complete C ABI guide and minimal quickstart for `glowGetApiV1`.
   - Added custom vector SVG icon ([`docs/logo.svg`](docs/logo.svg)) and LeviMC showcase assets ([`docs/showcase/`](docs/showcase/showcase.json)).
-  - Added Simplified Chinese README ([`README.zh-Hans.md`](README.zh-Hans.md)) with bidirectional language links.
+  - Added Simplified Chinese README (`README.zh-Hans.md`, later promoted to default [`README.md`](README.md)) with bidirectional language links.
   - Added GitHub Actions CI ([`.github/workflows/build.yml`](.github/workflows/build.yml)) and automated Release pipeline ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
 
 ### Changed
