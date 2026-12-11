@@ -2,6 +2,20 @@
 
 All notable changes to Glow are documented in this file.
 
+## [1.3.0] - 2026-12-11
+
+### Added
+- **Real-Shape Block Outlines & Same-Color Merging**:
+  - Added full block shape fitting (`oak_stairs`, `oak_slab`, `chest`, `oak_fence`, etc.) and 6-connected adjacent same-color outer silhouette merging (`blockMerge`, enabled by default).
+  - Added coordinate and region commands (`/glow block set|clear|fill|clear_area|clear_all`), `block_type` + `range` auto-glow rules (`/glow block rule set|clear|clear_all|list`, default range `16`, max `48`), and configurable break cleanup (`/glow config blockMerge|blockClearOnBreak on|off`).
+  - Unified block outlines with entities across X-Ray through-wall visibility, depth ordering, dark edge, outer halo, `duration` expiry, and `/glowstyle` (`F7`/`F8`) local controls.
+  - Added `BlockMaskVS.hlsl` (`7` HLSL source files compiled into `14` SM 6.0 DXIL shaders) and SQLite `schema v5` with automatic migration from `v2`/`v3`/`v4`.
+- **Backward-Compatible `GlowApiV1` Block Extensions**:
+  - Added `GlowBlockPosV1`, `GlowBlockAutoRuleV1`, `set_block_mark`, `clear_block_mark`, `get_block_mark_info`, `request_set_block_mark`, `request_clear_block_mark`, `set_block_auto_rule`, and `clear_block_auto_rule` (guarded by `GLOW_API_V1_HAS_FIELD`).
+
+### Changed
+- Switched default GitHub `README.md` to Simplified Chinese while maintaining bilingual navigation via [`README.en.md`](README.en.md), and updated `lip.toml` description to Simplified Chinese.
+
 ## [1.2.0] - 2026-12-11
 
 ### Added

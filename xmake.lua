@@ -15,7 +15,7 @@ if not has_config("vs_runtime") then
     set_runtimes("MD")
 end
 
-local glow_version = "1.2.0"
+local glow_version = "1.3.0"
 
 target("Glow")
     set_version(glow_version)
